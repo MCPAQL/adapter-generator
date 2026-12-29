@@ -36,6 +36,18 @@ import {
 
 The core package does not import Node-only APIs such as `fs`, `path`, or `child_process`. The root CLI package is responsible for reading inputs from disk and writing returned file payloads to the output directory.
 
+## Nested parameter schemas
+
+The builder matches each normalized parameter to its original name in `raw_capture.tools[].inputSchema`. For a nullable array, for example, the adapter parameter has `type: "array"`. Its `required` flag still describes whether the caller must supply the key.
+
+The adapter schema only allows flat parameter definitions. Pass `--provenance <build-dir>/adapter-provenance.json` when generating the package, or use `generateAdapterPackage({ schema: output.schema, provenance: output.metadata })` in the core API. Named introspection then returns the operation's JSON Schema in `data.operation.params_schema`, including nullability, nested object constraints and array items. Array parameters also expose `items` in the existing `parameters` list. Older bundles and packages generated without provenance keep the flat definitions.
+
+Named introspection preserves `additionalProperties: false` on the parameter object and includes any enabled adapter controls, such as the tenant selector. If a root constraint such as `dependencies`, `oneOf` or a schema-valued `additionalProperties` cannot be preserved under the adapter's parameter names, the builder omits the whole fragment and reports `PARAMS_SCHEMA_OMITTED`.
+
+The builder resolves local JSON Pointers within each tool. It omits the fragment for external, unresolved, cyclic, dynamic or recursive references, nested identifiers or anchors, and unsupported schema keywords. Known annotations and `x-*` extensions are safe to include. The builder only checks definitions reached by a reference.
+
+Nesting beyond 32 levels and more than 4,096 schema nodes in one operation also trigger omission. The generated adapter continues forwarding calls to the upstream for validation.
+
 ## Reviewing upstream environment access
 
 Before running an unfamiliar adapter, review `target.base_url` or the stdio command and the `env_vars` list printed by both CLIs. The schema builder also records these names in `schema-build-report.json` and `adapter-provenance.json`. The generator checks the current schema even when you supply older provenance.
