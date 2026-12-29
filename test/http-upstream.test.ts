@@ -17,11 +17,14 @@ type ToolCall = { name: string; arguments: Record<string, unknown> };
 async function adapter(scoped: boolean, options: {
   connect?: () => Promise<void>;
   list?: (args: Record<string, unknown>) => object;
+  items?: object;
+  shaping?: AdapterSchemaDocument["result_shaping"];
   mappings?: Record<string, string>;
 } = {}) {
   const schema: AdapterSchemaDocument = {
     name: "http-fixture", type: "adapter", version: "1.0.0", description: "HTTP fixture",
     target: { transport: "http", protocol: "custom", serialization: "json", base_url: "https://example.invalid/mcp" },
+    result_shaping: options.shaping,
     tenancy: scoped ? {
       header: "X-Project", noun: "project", list_operation: "list_projects", list_path: "projects",
       id_field: "id", name_field: "name", default_field: "default",
@@ -58,7 +61,7 @@ async function adapter(scoped: boolean, options: {
         return options.list!(call.arguments);
       }
       assert.equal(call.name, "items");
-      return { content: [], structuredContent: { project: this.transport.project } };
+      return { content: [], structuredContent: options.items ?? { project: this.transport.project } };
     }
   }
   const modules: Record<string, unknown> = {
@@ -194,6 +197,32 @@ test("tenant discovery follows three pages, maps cursors and selects a later def
   assert.deepEqual(calls, [{}, { pageToken: "two" }, { pageToken: "three" }]);
   await runtime.close();
   assert.deepEqual(runtime.transports.map((t) => t.closes), [1, 1]);
+});
+
+test("escaped tenant metadata counts toward the budget and survives READ shaping", async (t) => {
+  const budget = 1150;
+  const name = '"'.repeat(75);
+  const runtime = await adapter(true, {
+    list: () => ({ structuredContent: { projects: [{ id: "alpha", name }] } }),
+    items: { id: 42, payload: "x".repeat(800) },
+    shaping: {
+      max_result_chars: budget,
+      handles: [{
+        operations: ["list_items"], id_path: "id", keep_paths: ["id"],
+        continuation: { operation: "list_items", params: { id: "${handle}" } },
+      }],
+    },
+  });
+  t.after(runtime.close);
+  const chars = (payload: unknown) => JSON.stringify({ content: [{ type: "text", text: JSON.stringify(payload) }] }).length;
+  const full = await runtime.call("list_items", { _full_result: true });
+  assert.ok(chars({ success: true, data: full.data }) < budget);
+  assert.ok(chars(full) > budget);
+  const result = await runtime.call("list_items", {});
+  assert.ok(chars(result) <= budget);
+  assert.deepEqual(result._meta.project, { id: "alpha", name, source: "only" });
+  assert.equal(result.data.continuation.params.id, 42);
+  assert.match(result._meta.shaped.full_result, /_full_result/);
 });
 
 test("tenant discovery detects cursor cycles without caching a partial list", async () => {

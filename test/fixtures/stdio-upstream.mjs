@@ -60,12 +60,12 @@ server.registerTool("aborted_count", {}, async () => ({
 server.registerTool(
   "big",
   // _full_result is declared so the test can see if the adapter ever forwards it.
-  { inputSchema: { size: z.number(), _full_result: z.boolean().optional() } },
+  { inputSchema: { size: z.number(), id: z.unknown().optional(), fill: z.string().optional(), _full_result: z.boolean().optional() } },
   async (args) => {
     const record = {
-      evidence_id: "ev_fixture",
+      evidence_id: Object.hasOwn(args, "id") ? args.id : "ev_fixture",
       limitations: ["fixture"],
-      normalized_result: { coverage: { status: "complete" }, payload: "x".repeat(args.size) },
+      normalized_result: { coverage: { status: "complete" }, payload: (args.fill ?? "x").repeat(args.size) },
       received: Object.keys(args).sort(),
     };
     return { content: [{ type: "text", text: JSON.stringify(record) }], structuredContent: record };
@@ -78,6 +78,23 @@ server.registerTool("view", { inputSchema: { source: z.object({ evidence_id: z.s
   content: [{ type: "text", text: source.evidence_id }],
   structuredContent: { viewed: source.evidence_id },
 }));
+
+server.registerTool("view_number", { inputSchema: { id: z.number(), label: z.string() } }, async ({ id, label }) => ({
+  content: [],
+  structuredContent: { viewed: id, label },
+}));
+
+server.registerTool("increment", {}, async () => {
+  const structuredContent = { calls: ++calls, updated: true };
+  return {
+    content: [
+      { type: "text", text: JSON.stringify(structuredContent) },
+      { type: "text", text: JSON.stringify({ updated: true, calls }, null, 2) },
+      { type: "text", text: "Saved." },
+    ],
+    structuredContent,
+  };
+});
 
 server.registerTool("crash", {}, async () => {
   setImmediate(() => process.exit(3));

@@ -87,6 +87,36 @@ Tenant discovery starts with `{}` and passes each `nextCursor` to the next reque
 
 Schema build fails if the upstream is not HTTP, `list_operation` is not a READ operation or has required parameters, an operation that declares `<noun>_id` is not listed as unscoped, an unscoped operation is unknown, `noun` is not lowercase snake_case, or a generated operation name collides with an existing one. See `examples/generated/chief-mcp-projects` for a worked example.
 
+## Result shaping
+
+HTTP and stdio adapters can shape successful upstream results. Enable it in the schema overrides for READ operations whose upstream retains the result and supports a follow-up call.
+
+```json
+{
+  "result_shaping": {
+    "max_result_chars": 32000,
+    "drop_duplicate_text": true,
+    "handles": [{
+      "operations": ["analyze"],
+      "id_path": "evidence_id",
+      "keep_paths": ["evidence_id", "limitations"],
+      "continuation": { "operation": "view", "params": { "id": "${handle}" } }
+    }]
+  }
+}
+```
+
+A whole `${handle}` value preserves the ID's JSON type, including inside nested objects and arrays. Embedded tokens such as `item/${handle}` produce text. Use strings for integer IDs beyond JavaScript's safe integer range. Missing, null and empty-string IDs cannot form a continuation.
+
+The adapter removes text blocks that parse to the same JSON as the structured result when `drop_duplicate_text` is on. It lists omissions in `_meta.shaped` and includes a `full_result` hint only for a READ summary that omits unique data. The `original_chars` and `returned_chars` diagnostics describe the serialized `data` field.
+
+**One budget covers the entire response.** The adapter measures `JSON.stringify(callToolResult).length` in UTF-16 units, including escaped text, metadata, the MCP content wrapper and batch framing. The transport adds JSON-RPC framing separately. `MCPAQL_RESULT_BUDGET_CHARS` overrides `max_result_chars`. Zero disables the budget and leaves duplicate removal independent.
+
+- A single READ with a handle rule uses a summary and continuation if the response exceeds the budget. A missing or unusable handle preserves the full data and reports `_meta.shaped.budget_exceeded`. Operations without a rule keep their data.
+- A READ batch shares the budget across all entries. The adapter summarizes oversized entries first, then chooses the largest remaining savings until the response fits. It preserves order and keeps smaller results intact when possible.
+- If a READ summary or completed READ batch still cannot fit, the adapter returns `RESULT_BUDGET_EXCEEDED`. Use a smaller batch or raise the budget. A budget smaller than the minimum error envelope cannot be honored.
+- Set `params._full_result: true` to bypass shaping for one operation. The adapter strips this flag before calling upstream. Explicit full results, failures, approval and pending-operation records, and non-READ responses are preserved even when they put the response over budget.
+
 ## Publishable packages
 
 Generated adapters are private workspace packages by default. Pass `--package <package-config.json>` to `generate-cli` (or `packageConfig` to `generateAdapterPackage`) to emit one that can be published to npm and run with `npx`:

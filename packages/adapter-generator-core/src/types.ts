@@ -136,9 +136,11 @@ export interface AdapterStdioTarget {
  */
 export interface AdapterResultShaping {
   /**
-   * Over this many characters (serialized result data), operations with a handle rule return a
-   * summary and a continuation instead of the full result. 0 disables; the adapter's
-   * MCPAQL_RESULT_BUDGET_CHARS overrides it.
+   * UTF-16 length of the serialized MCP tool result, including escaping and metadata.
+   * A READ batch shares one budget across all entries and framing. The adapter summarizes
+   * eligible READs with the largest savings first, preserving explicit full results, errors
+   * and approval records even if they exceed the budget. Single reads without a usable
+   * handle retain their data. MCPAQL_RESULT_BUDGET_CHARS overrides this. Zero disables it.
    */
   max_result_chars?: number;
   /** Drop text content blocks that are JSON for exactly the structuredContent (the same data twice). */
@@ -154,7 +156,7 @@ export interface AdapterResultHandle {
   id_path: string;
   /** Dotted structuredContent paths always kept in the summary (identity, coverage, limitations, ...). */
   keep_paths: string[];
-  /** Ready-to-call follow-up; every string exactly "${handle}" is replaced with the id. */
+  /** A whole "${handle}" value keeps the id's JSON type. Embedded tokens interpolate as text. */
   continuation: { operation: string; params: Record<string, unknown> };
 }
 
