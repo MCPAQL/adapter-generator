@@ -73,6 +73,20 @@ test("adapter-generator-core builds schema and adapter files from in-memory inpu
   assert.match(adapterPackage.files.find((file) => file.path === "README.md")?.content ?? "", /Supported Endpoints/);
 });
 
+test("generated schemas preserve the danger level and confirmation derived after overrides", () => {
+  for (const danger_level of ["safe", "reversible", "dangerous", "destructive"] as const) {
+    const { schema } = buildSchemaFromDiscoveryBundle({
+      bundle: syntheticBundle,
+      overrides: { operations: { list_things: { endpoint: "UPDATE", danger_level } } },
+    });
+    const file = generateAdapterPackage({ schema }).files.find((entry) => entry.path === "src/schema.json");
+    assert.ok(file);
+    const [operation] = JSON.parse(file.content).operations.update;
+    assert.equal(operation.danger_level, danger_level);
+    assert.equal(operation.requires_confirmation, danger_level === "dangerous" || danger_level === "destructive");
+  }
+});
+
 test("adapter-generator-core source has no live Node builtin imports", async () => {
   const coreSrcDir = path.resolve(import.meta.dirname, "../packages/adapter-generator-core/src");
   const files = ["index.ts", "types.ts"];
