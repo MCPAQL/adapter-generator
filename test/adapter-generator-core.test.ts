@@ -66,6 +66,7 @@ test("adapter-generator-core builds schema and adapter files from in-memory inpu
     "src/provenance.json",
     "src/schema.json",
     "src/server.ts",
+    "test/endpoint-binding.test.mjs",
     "tsconfig.json",
   ]);
   assert.match(adapterPackage.files.find((file) => file.path === "src/server.ts")?.content ?? "", /ListToolsRequestSchema/);
