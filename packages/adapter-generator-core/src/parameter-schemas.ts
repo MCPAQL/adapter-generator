@@ -167,12 +167,17 @@ function schemaProjector(root: Schema) {
     const target = child(resolveReference(root, value.$ref));
     if (Object.keys(result).length === 0) return target;
     // Leave the type visible for references annotated with e.g. a description.
-    // Keep sibling validation constraints in a separate schema.
     if (isObject(target) && Object.keys(result).every((key) =>
       key === "description" || key === "title" || key === "default")) {
       return { ...target, ...result };
     }
-    return { allOf: [target, result] };
+    // Only the enclosing schema can see annotations from both allOf branches.
+    // Keep any unevaluated keywords inside the reference target scoped to it.
+    const { unevaluatedProperties, unevaluatedItems, ...siblings } = result;
+    const combined: Schema = { allOf: Object.keys(siblings).length ? [target, siblings] : [target] };
+    if (unevaluatedProperties !== undefined) combined.unevaluatedProperties = unevaluatedProperties;
+    if (unevaluatedItems !== undefined) combined.unevaluatedItems = unevaluatedItems;
+    return combined;
   }
   return project;
 }

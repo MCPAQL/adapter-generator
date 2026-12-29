@@ -233,6 +233,68 @@ test("local item references resolve within the tool and leave no dangling pointe
   assert.equal(validate({ matrix: [[-1]] }), false);
 });
 
+function checkRefSiblings(target: object, siblings: object, cases: [unknown, boolean][]) {
+  const $defs = { target };
+  const properties = { value: { $ref: "#/$defs/target", ...siblings } };
+  const { metadata, warnings } = buildWith(properties, $defs);
+  assert.deepEqual(warnings, []);
+  const fragment = metadata.operations[0].params_schema;
+  assert.ok(fragment);
+  const validator = new Ajv2020({ strictTypes: false, strictTuples: false });
+  const upstream = validator.compile({ type: "object", properties, $defs });
+  const projected = validator.compile(fragment);
+  for (const [value, expected] of cases) {
+    assert.equal(upstream({ value }), expected, `upstream ${JSON.stringify(value)}`);
+    assert.equal(projected({ value }), expected, `projected ${JSON.stringify(value)}`);
+  }
+}
+
+test("unevaluatedProperties sees properties evaluated by both $ref and its siblings", () => {
+  const named = { type: "object", properties: { name: { type: "string" } } };
+  checkRefSiblings(named, { unevaluatedProperties: false }, [
+    [{ name: "x" }, true],
+    [{ name: "x", extra: 1 }, false],
+    [{ name: 1 }, false],
+  ]);
+  checkRefSiblings(named, { properties: { id: { type: "integer" } }, unevaluatedProperties: false }, [
+    [{ name: "x", id: 1 }, true],
+    [{ name: "x", id: "bad" }, false],
+    [{ name: "x", id: 1, extra: 1 }, false],
+  ]);
+});
+
+test("unevaluatedItems sees prefix items evaluated by both $ref and its siblings", () => {
+  const row = { type: "array", prefixItems: [{ type: "string" }] };
+  checkRefSiblings(row, { unevaluatedItems: false }, [
+    [["x"], true],
+    [["x", 1], false],
+    [[1], false],
+  ]);
+  checkRefSiblings(row, { prefixItems: [true, { type: "integer" }], minItems: 2, unevaluatedItems: false }, [
+    [["x", 1], true],
+    [["x"], false],
+    [[1, 1], false],
+    [["x", "bad"], false],
+    [["x", 1, 2], false],
+  ]);
+});
+
+test("unevaluated constraints inside a $ref target cannot see the caller's annotations", () => {
+  const target = {
+    properties: { name: { type: "string" } }, unevaluatedProperties: false,
+    prefixItems: [{ type: "string" }], unevaluatedItems: false,
+  };
+  checkRefSiblings(target, {
+    properties: { id: { type: "integer" } }, unevaluatedProperties: false,
+    prefixItems: [true, { type: "integer" }], unevaluatedItems: false,
+  }, [
+    [{ name: "x" }, true],
+    [{ name: "x", id: 1 }, false],
+    [["x"], true],
+    [["x", 1], false],
+  ]);
+});
+
 test("local references decode URI fragments before JSON Pointer escapes", () => {
   const { metadata } = buildWith(
     { values: { type: "array", items: { $ref: "#/$defs/My%20Type" } } },
