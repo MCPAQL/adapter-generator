@@ -781,18 +781,19 @@ type AdapterProvenance = {
   operations?: Array<{
     operation_name: string;
     param_mappings?: Record<string, string>;
-    params_schema?: { properties: ParameterProperties };
+    params_schema?: { properties: ParameterProperties; additionalProperties?: false };
   }>;
 };
 const adapterProvenance = provenance as unknown as AdapterProvenance;
 
-function parameterDetails(definition: OperationDefinition, useCapture = true) {
+function parameterDetails(definition: OperationDefinition, { useCapture = true, resultShaping = false } = {}) {
   const captured = useCapture
-    ? adapterProvenance.operations?.find((entry) => entry.operation_name === definition.name)?.params_schema?.properties
+    ? adapterProvenance.operations?.find((entry) => entry.operation_name === definition.name)?.params_schema
     : undefined;
+  const capturedProperties = captured?.properties;
   const entries = Object.entries(definition.params ?? {});
   const properties: ParameterProperties = Object.fromEntries(entries.map(([name, { required, ...flat }]) => [
-    name, captured && Object.hasOwn(captured, name) ? captured[name] : flat,
+    name, capturedProperties && Object.hasOwn(capturedProperties, name) ? capturedProperties[name] : flat,
   ]));
   const parameters = entries.map(([name, param]) => {
     const schema = properties[name];
@@ -808,10 +809,16 @@ function parameterDetails(definition: OperationDefinition, useCapture = true) {
       ...(param.type === "array" && items && typeof items === "object" ? { items } : {}),
     };
   });
-  if (!captured) return { parameters };
-  // The live definition also includes adapter-supplied parameters (e.g. the tenant selector).
+  if (!capturedProperties) return { parameters };
+  // The live definition includes the tenant selector. The proxy also consumes
+  // _full_result itself when shaping is enabled, before forwarding parameters.
+  const closed = captured.additionalProperties === false;
+  if (closed && resultShaping) properties._full_result = { type: "boolean" };
   const required = parameters.filter((param) => param.required).map((param) => param.name);
-  return { parameters, params_schema: { type: "object", properties, ...(required.length ? { required } : {}) } };
+  return { parameters, params_schema: {
+    type: "object", properties, ...(required.length ? { required } : {}),
+    ...(closed ? { additionalProperties: false } : {}),
+  } };
 }
 `;
 
@@ -1269,7 +1276,7 @@ function buildOperationDetails(name: string) {
     name, endpoint: item.endpoint, mcpTool: TOOL_NAME_BY_ENDPOINT[item.endpoint],
     description: item.definition.description,
     ...operationSafety(item.endpoint, item.definition),
-    ...parameterDetails(item.definition${hasTemplates ? ", !Object.hasOwn(rawTemplates, name)" : ""}),
+    ...parameterDetails(item.definition${hasTemplates ? ", { useCapture: !Object.hasOwn(rawTemplates, name) }" : ""}),
   };
 }
 
@@ -1776,7 +1783,7 @@ function buildOperationDetails(name: string) {
     mcpTool: TOOL_NAME_BY_ENDPOINT[item.endpoint],
     description: item.definition.description,
     ...operationSafety(item.endpoint, item.definition),
-    ...parameterDetails(item.definition),
+    ...parameterDetails(item.definition, { resultShaping: Boolean(RESULT_SHAPING) }),
     returns: {
       name: "WrappedToolResult",
       kind: "object",

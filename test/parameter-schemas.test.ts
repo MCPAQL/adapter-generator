@@ -2,9 +2,9 @@ import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
-import { buildSchemaFromDiscoveryBundle, type DiscoveryBundle } from "@mcpaql/adapter-generator-core";
+import { buildSchemaFromDiscoveryBundle, type DiscoveryBundle, type SchemaBuildOutput } from "@mcpaql/adapter-generator-core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
@@ -60,12 +60,32 @@ test("primitive and structured arrays retain item types, enums and required fiel
   assert.equal(validate({}), false);
 });
 
-function buildWith(properties: Record<string, unknown>, definitions = {}, required = Object.keys(properties)) {
+test("GitHub, Chief and Playwright retain their nested schemas and root property policies", () => {
+  const { metadata, warnings } = buildSchemaFromDiscoveryBundle({ bundle });
+  assert.deepEqual(warnings, []);
+  const [, search, upload, , push] = metadata.operations;
+  assert.ok(search.params_schema && upload.params_schema && push.params_schema);
+  const assets = ajv.compile(search.params_schema);
+  assert.equal(assets({ query: "q", asset_ids: ["id"] }), true);
+  assert.equal(assets({ query: "q", assetIds: ["id"] }), false);
+  const paths = ajv.compile(upload.params_schema);
+  assert.equal(paths({ paths: ["file"] }), true);
+  assert.equal(paths({ paths: [0] }), false);
+  assert.equal(paths({ paths: [], extra: true }), false);
+  const files = ajv.compile(push.params_schema);
+  assert.equal(files({ files: [{ path: "a", content: "b" }], extra: true }), true);
+  assert.equal(files({ files: [{ path: "a" }] }), false);
+});
+
+function buildWith(
+  properties: Record<string, unknown>, definitions = {}, required = Object.keys(properties), root: Record<string, unknown> = {},
+) {
   const op = bundle.normalized_bundle.operations[1];
+  const inputSchema = { type: "object", properties, $defs: definitions, ...root };
   return buildSchemaFromDiscoveryBundle({
     bundle: {
       ...bundle,
-      raw_capture: { tools: [{ name: op.source_tool_name, inputSchema: { type: "object", properties, $defs: definitions } }] },
+      raw_capture: { tools: [{ name: op.source_tool_name, inputSchema }] },
       normalized_bundle: { warnings: [], operations: [{
         ...op, params: Object.keys(properties).map((name) => ({
           name, original_name: name, type: "object", required: required.includes(name),
@@ -75,6 +95,63 @@ function buildWith(properties: Record<string, unknown>, definitions = {}, requir
     },
   });
 }
+
+test("unsupported constraints on the parameter object omit the whole fragment and keep flat parameters", () => {
+  const properties = {
+    tags: { type: "array", items: { type: "string" } },
+    credit_card: { type: "string" },
+    billing_address: { type: "string" },
+  };
+  const billing = { required: ["billing_address"] };
+  const constraints = {
+    dependencies: { credit_card: ["billing_address"] },
+    dependentRequired: { credit_card: ["billing_address"] },
+    dependentSchemas: { credit_card: billing },
+    anyOf: [billing], oneOf: [billing], allOf: [billing], not: billing,
+    if: billing, then: billing, else: billing,
+    minProperties: 1, maxProperties: 2, patternProperties: { "^credit": false },
+    propertyNames: { pattern: "^bill" }, unevaluatedProperties: false,
+    $ref: "#/$defs/billing", $dynamicRef: "#billing", $recursiveRef: "#",
+    additionalProperties: { type: "integer" }, enum: [{}], const: {},
+    required: ["billing_address"], type: "array",
+  };
+  for (const [keyword, value] of Object.entries(constraints)) {
+    const { schema, metadata, warnings } = buildWith(properties, { billing }, [], { [keyword]: value });
+    assert.equal(metadata.operations[0].params_schema, undefined, keyword);
+    assert.equal(schema.operations.read[0].params?.tags.type, "array");
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+    assert.equal(warnings[0].tool, "searchKnowledgeBase");
+    assert.equal(warnings[0].field, "inputSchema." + keyword);
+  }
+});
+
+test("closed roots reject unknown keys even without nested values and omit conflicting parameters", () => {
+  const closed = { additionalProperties: false };
+  for (const properties of [{}, { name: { type: "string" } }]) {
+    const { metadata, warnings } = buildWith(properties, {}, [], closed);
+    assert.deepEqual(warnings, []);
+    const validate = ajv.compile(metadata.operations[0].params_schema!);
+    assert.equal(validate({}), true);
+    assert.equal(validate({ unknown: 1 }), false);
+  }
+
+  const tags = { type: "array", items: { type: "string" } };
+  const output = buildWith({ tags, extra: { type: "string" } }, {}, [], { ...closed, properties: { tags } });
+  assert.equal(output.metadata.operations[0].params_schema, undefined);
+  assert.equal(output.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+  assert.equal(output.warnings[0].field, "inputSchema.additionalProperties");
+});
+
+test("root annotations, definitions and explicit open objects allow nested schemas", () => {
+  const { metadata, warnings } = buildWith({ tags: { type: "array", items: { $ref: "#/definitions/tag" } } }, {}, [], {
+    title: "Tags", description: "Search by tag", additionalProperties: true, definitions: { tag: { type: "string" } },
+  });
+  assert.deepEqual(warnings, []);
+  const validate = ajv.compile(metadata.operations[0].params_schema!);
+  assert.equal(validate({ tags: ["x"], extra: 1 }), true);
+  assert.equal(validate({ tags: [1] }), false);
+});
 
 const jsonValues = [null, false, true, 0, 1.5, "text", [], {}];
 
@@ -320,10 +397,9 @@ test("nullable enums retain null in JSON Schema and only strings in the adapter 
   assert.equal(validate({ query: "other" }), false);
 });
 
-test("generated adapter exposes the persisted schema only on named introspection", async (t) => {
+async function startAdapter(t: TestContext, output: SchemaBuildOutput) {
   const root = await mkdtemp(path.join(tmpdir(), "mcpaql-nested-"));
   t.after(() => rm(root, { force: true, recursive: true }));
-  const output = await buildSchemaFromBundle({ bundlePath: path.join(import.meta.dirname, "fixtures/nested-parameters.json") });
   await persistSchemaBuild(output, root);
   await generateAdapterPackage({
     schemaPath: path.join(root, "adapter-schema.json"),
@@ -338,12 +414,17 @@ test("generated adapter exposes the persisted schema only on named introspection
   await client.connect(new StdioClientTransport({
     command: process.execPath, args: ["--import", "tsx", "src/server.ts"], cwd: root,
   }));
-  const introspect = async (name?: string) => {
+  return async (name?: string) => {
     const result = await client.callTool({
       name: "mcp_aql_read", arguments: { operation: "introspect", params: { query: "operations", name } },
     });
     return JSON.parse((result.content as Array<{ text: string }>)[0].text).data;
   };
+}
+
+test("generated adapter exposes the persisted schema only on named introspection", async (t) => {
+  const output = await buildSchemaFromBundle({ bundlePath: path.join(import.meta.dirname, "fixtures/nested-parameters.json") });
+  const introspect = await startAdapter(t, output);
   assert.doesNotMatch(JSON.stringify(await introspect()), /params_schema/);
   for (const op of output.metadata.operations) {
     const { operation } = await introspect(op.operation_name);
@@ -358,4 +439,30 @@ test("generated adapter exposes the persisted schema only on named introspection
       assert.equal(param.required, op.params_schema.required?.includes(param.name) ?? false);
     }
   }
+});
+
+test("named introspection keeps closed objects compatible with adapter controls and respects omissions", async (t) => {
+  const input = structuredClone(bundle);
+  input.normalized_bundle.operations.push({
+    ...input.normalized_bundle.operations[1], source_tool_name: "list_projects", operation_name: "list_projects",
+    maps_to: "tool:list_projects", params: [],
+  });
+  input.raw_capture!.tools[2] = {
+    name: "browser_file_upload", inputSchema: { ...fixture.raw_capture.tools[2].inputSchema, minProperties: 1 },
+  };
+  const output = buildSchemaFromDiscoveryBundle({
+    bundle: input,
+    overrides: {
+      tenancy: { header: "X-Project", noun: "project", list_operation: "list_projects", id_field: "id", name_field: "name" },
+      result_shaping: { drop_duplicate_text: true },
+    },
+  });
+  const introspect = await startAdapter(t, output);
+  const { operation } = await introspect("search_knowledge_base");
+  const validate = ajv.compile(operation.params_schema);
+  assert.equal(validate({ query: "q", project_id: "p", _full_result: true }), true);
+  assert.equal(validate({ query: "q", project_id: 1 }), false);
+  assert.equal(validate({ query: "q", _full_result: "yes" }), false);
+  assert.equal(validate({ query: "q", extra: true }), false);
+  assert.equal((await introspect("browser_file_upload")).operation.params_schema, undefined);
 });

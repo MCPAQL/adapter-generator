@@ -39,7 +39,7 @@ function parameterType(schema: Schema | boolean, fallback: string): string {
 
 class SchemaError extends Error {}
 
-function isPropertyDependency(value: unknown): value is string[] {
+function isUniqueStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((name) => typeof name === "string")
     && new Set(value).size === value.length;
 }
@@ -87,7 +87,7 @@ function schemaProjector(root: Schema) {
           if (!isObject(entry)) throw new SchemaError("invalid dependency map");
           for (const [name, dep] of Object.entries(entry)) {
             if (key === "dependentRequired" || (key === "dependencies" && Array.isArray(dep))) {
-              if (!isPropertyDependency(dep)) throw new SchemaError("invalid property dependency");
+              if (!isUniqueStringArray(dep)) throw new SchemaError("invalid property dependency");
               dependentRequired ??= new Map();
               const existing = dependentRequired.get(name);
               dependentRequired.set(name, existing ? [...new Set([...existing, ...dep])] : dep);
@@ -164,36 +164,60 @@ function parameterSource(raw: unknown, param: DiscoveryParam): Schema | boolean 
   return hasDetails(inline) ? inline : undefined;
 }
 
+// Only the outer object is re-keyed. Its constraints can refer to multiple
+// original names, so projecting individual properties cannot preserve them.
+const UNSUPPORTED_ROOT_CONSTRAINTS = [
+  "dependencies", "dependentRequired", "dependentSchemas", "anyOf", "oneOf", "allOf",
+  "not", "if", "then", "else", "minProperties", "maxProperties", "patternProperties",
+  "propertyNames", "unevaluatedProperties", "$ref", "$dynamicRef", "$recursiveRef", "enum", "const",
+];
+
+function unsupportedRootKeyword(input: Schema, params: DiscoveryParam[]): string | undefined {
+  const keyword = UNSUPPORTED_ROOT_CONSTRAINTS.find((key) => Object.hasOwn(input, key));
+  if (keyword) return keyword;
+  if (input.type !== undefined && input.type !== "object") return "type";
+  if (input.required !== undefined) {
+    const required = new Set(params.filter((param) => param.required).map((param) => param.original_name));
+    if (!isUniqueStringArray(input.required) || input.required.some((name) => !required.has(name))) return "required";
+  }
+  if (Object.hasOwn(input, "additionalProperties") && typeof input.additionalProperties !== "boolean") {
+    return "additionalProperties";
+  }
+  if (input.additionalProperties === false) {
+    const properties = input.properties;
+    if (params.some((param) => !isObject(properties) || !Object.hasOwn(properties, param.original_name))) {
+      return "additionalProperties";
+    }
+  }
+  return undefined;
+}
+
 export function buildOperationParams(
   operation: DiscoveryOperation,
   inputSchema: Schema | undefined,
   warnings: SchemaBuildOutput["warnings"],
 ): { params: AdapterSchemaOperation["params"]; paramsSchema?: ParamsSchema } {
-  if (!operation.params.length) return { params: undefined };
   const project = schemaProjector(inputSchema ?? {});
   const params: Array<[string, AdapterParam]> = [];
   const properties: Array<[string, Schema | boolean]> = [];
   const required: string[] = [];
-  let includeSchema = false;
-  let failed = false;
+  const closed = inputSchema?.additionalProperties === false;
+  let includeSchema = closed;
+  let omission: { field: string; reason: string } | undefined;
   for (const param of operation.params) {
     const source = parameterSource(inputSchema?.properties, param);
     let schema: Schema | boolean = {};
-    if (source !== undefined && !failed) {
+    if (source !== undefined && !omission) {
       try {
         schema = project(source);
       } catch (error) {
         if (!(error instanceof SchemaError)) throw error;
         // A partial fragment would silently accept values that the upstream rejects.
-        failed = true;
-        warnings.push({
-          code: "PARAMS_SCHEMA_OMITTED", severity: "warning", tool: operation.source_tool_name, field: param.name,
-          message: `Omitted params_schema for '${operation.operation_name}': ${error.message}.`,
-        });
+        omission = { field: param.name, reason: error.message };
       }
     }
     const fallback = typeof param.type === "string" ? param.type : "object";
-    const type = parameterType(failed && source !== undefined ? source : schema, fallback);
+    const type = parameterType(omission && source !== undefined ? source : schema, fallback);
     const flat: AdapterParam = { type };
     if (param.required) {
       flat.required = true;
@@ -221,12 +245,22 @@ export function buildOperationParams(
     params.push([param.name, flat]);
     properties.push([param.name, schema]);
   }
+  // Still project the parameters above for flat type inference, including local references.
+  const keyword = inputSchema && unsupportedRootKeyword(inputSchema, operation.params);
+  if (keyword) omission = { field: `inputSchema.${keyword}`, reason: `cannot preserve root '${keyword}'` };
+  if (omission) {
+    warnings.push({
+      code: "PARAMS_SCHEMA_OMITTED", severity: "warning", tool: operation.source_tool_name, field: omission.field,
+      message: `Omitted params_schema for '${operation.operation_name}': ${omission.reason}.`,
+    });
+  }
   return {
-    params: Object.fromEntries(params),
-    paramsSchema: includeSchema && !failed ? {
+    params: params.length ? Object.fromEntries(params) : undefined,
+    paramsSchema: includeSchema && !omission ? {
       type: "object",
       properties: Object.fromEntries(properties),
       ...(required.length ? { required } : {}),
+      ...(closed ? { additionalProperties: false } : {}),
     } : undefined,
   };
 }

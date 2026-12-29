@@ -42,7 +42,9 @@ The builder matches each normalized parameter to its original name in `raw_captu
 
 The adapter schema only allows flat parameter definitions. Pass `--provenance <build-dir>/adapter-provenance.json` when generating the package, or use `generateAdapterPackage({ schema: output.schema, provenance: output.metadata })` in the core API. Named introspection then returns the operation's JSON Schema in `data.operation.params_schema`, including nullability, nested object constraints and array items. Array parameters also expose `items` in the existing `parameters` list. Older bundles and packages generated without provenance keep the flat definitions.
 
-The builder resolves local JSON Pointers within each tool. An external, unresolved or cyclic reference, nesting beyond 32 levels, or more than 4,096 schema nodes in one operation causes the builder to omit that operation's fragment and report `PARAMS_SCHEMA_OMITTED`. The generated adapter continues forwarding calls to the upstream for validation.
+Named introspection preserves `additionalProperties: false` on the parameter object and includes any enabled adapter controls, such as the tenant selector. If a root constraint such as `dependencies`, `oneOf` or a schema-valued `additionalProperties` cannot be preserved under the adapter's parameter names, the builder omits the whole fragment and reports `PARAMS_SCHEMA_OMITTED`.
+
+The builder resolves local JSON Pointers within each tool. External, unresolved or cyclic references, nesting beyond 32 levels, and more than 4,096 schema nodes in one operation also trigger omission. The generated adapter continues forwarding calls to the upstream for validation.
 
 ## Reviewing upstream environment access
 

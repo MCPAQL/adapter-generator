@@ -302,6 +302,7 @@ export interface SchemaBuildOutput {
         type: "object";
         properties: Record<string, Record<string, unknown> | boolean>;
         required?: string[];
+        additionalProperties?: false;
       };
     }>;
   };

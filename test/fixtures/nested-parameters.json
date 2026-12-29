@@ -11,6 +11,7 @@
         "name": "create_action",
         "inputSchema": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "schedule": {
               "type": ["null", "object"],
@@ -32,6 +33,7 @@
         "name": "searchKnowledgeBase",
         "inputSchema": {
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "assetIds": { "type": ["null", "array"], "items": { "type": "string" } },
             "query": { "type": "string", "pattern": "^\\S" }
@@ -42,14 +44,18 @@
       {
         "name": "browser_file_upload",
         "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
           "type": "object",
+          "additionalProperties": false,
           "properties": { "paths": { "type": "array", "items": { "type": "string" } } }
         }
       },
       {
         "name": "browser_fill_form",
         "inputSchema": {
+          "$schema": "http://json-schema.org/draft-07/schema#",
           "type": "object",
+          "additionalProperties": false,
           "properties": {
             "fields": {
               "type": "array",
@@ -67,6 +73,23 @@
             }
           },
           "required": ["fields"]
+        }
+      },
+      {
+        "name": "push_files",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "files": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": { "content": { "type": "string" }, "path": { "type": "string" } },
+                "required": ["path", "content"]
+              }
+            }
+          },
+          "required": ["files"]
         }
       }
     ]
@@ -105,6 +128,14 @@
         "danger_level": "dangerous", "needs_review": false, "review_reasons": [],
         "params": [
           { "name": "fields", "original_name": "fields", "type": "array", "required": true, "source_path": "inputSchema.properties.fields" }
+        ]
+      },
+      {
+        "source_tool_name": "push_files", "operation_name": "push_files", "maps_to": "tool:push_files",
+        "description": "Push files", "endpoint": "UPDATE", "endpoint_confidence": "high",
+        "danger_level": "reversible", "needs_review": false, "review_reasons": [],
+        "params": [
+          { "name": "files", "original_name": "files", "type": "array", "required": true, "source_path": "inputSchema.properties.files" }
         ]
       }
     ]
