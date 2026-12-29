@@ -739,6 +739,32 @@ for (const [endpoint, operations] of Object.entries(schema.operations) as Array<
   }
 }
 
+function isHighRisk(definition?: OperationDefinition): boolean {
+  return definition?.danger_level === "dangerous" || definition?.danger_level === "destructive";
+}
+
+function endpointPermissions(endpoint: EndpointName, highRisk: boolean) {
+  return {
+    readOnly: endpoint === "READ",
+    destructive: endpoint === "DELETE" || endpoint === "EXECUTE" || highRisk,
+  };
+}
+
+function operationSafety(endpoint: EndpointName, definition?: OperationDefinition) {
+  const highRisk = isHighRisk(definition);
+  return {
+    danger_level: definition?.danger_level,
+    // Supplied schemas can omit the flag or set it to false even for high-risk operations.
+    requires_confirmation: definition?.requires_confirmation === true || highRisk,
+    permissions: endpointPermissions(endpoint, highRisk),
+  };
+}
+
+function toolAnnotations(endpoint: EndpointKey, operations: OperationDefinition[]) {
+  const { readOnly, destructive } = endpointPermissions(endpoint.toUpperCase() as EndpointName, operations.some(isHighRisk));
+  return { readOnlyHint: readOnly, destructiveHint: destructive };
+}
+
 function validateEndpoint(toolName: string, operation: string) {
   const item = TOOL_BY_OPERATION.get(operation);
   if (!item) {
@@ -1137,6 +1163,7 @@ function buildOperationDetails(name: string) {
     return {
       name: "introspect", endpoint: "READ", mcpTool: "mcp_aql_read",
       description: "Discover available operations.",
+      ...operationSafety("READ"),
       parameters: [
         { name: "query", type: "string", required: true, description: "'operations' or 'types'", enum: ["operations", "types"] },
         { name: "name", type: "string", required: false, description: "Operation or type name." },
@@ -1148,6 +1175,7 @@ function buildOperationDetails(name: string) {
   return {
     name, endpoint: item.endpoint, mcpTool: TOOL_NAME_BY_ENDPOINT[item.endpoint],
     description: item.definition.description,
+    ...operationSafety(item.endpoint, item.definition),
     parameters: Object.entries(item.definition.params ?? {}).map(([pn, p]) => ({
       name: pn, type: p.type, required: Boolean(p.required), description: p.description, default: p.default, enum: p.enum,
     })),
@@ -1206,7 +1234,7 @@ server.setRequestHandler(ListToolsRequestSchema, async (): Promise<ListToolsResu
         properties: { operation: { type: "string", description: "MCP-AQL operation name." }, params: { type: "object", description: "Operation parameters." } },
         required: ["operation"],
       },
-      annotations: { readOnlyHint: endpoint === "read", destructiveHint: endpoint === "delete" || endpoint === "execute" },
+      annotations: toolAnnotations(endpoint, ops ?? []),
     })),
 }));
 
@@ -1616,7 +1644,7 @@ function buildOperationDetails(name: string) {
       endpoint: "READ",
       mcpTool: "mcp_aql_read",
       description: "Discover available operations and wrapped upstream result types.",
-      permissions: { readOnly: true, destructive: false },
+      ...operationSafety("READ"),
       parameters: [
         { name: "query", type: "string", required: true, description: "Either 'operations' or 'types'.", enum: ["operations", "types"] },
         { name: "name", type: "string", required: false, description: "Optional operation or type name for details." },
@@ -1638,10 +1666,7 @@ function buildOperationDetails(name: string) {
     endpoint: item.endpoint,
     mcpTool: TOOL_NAME_BY_ENDPOINT[item.endpoint],
     description: item.definition.description,
-    permissions: {
-      readOnly: item.endpoint === "READ",
-      destructive: item.endpoint === "DELETE" || item.endpoint === "EXECUTE",
-    },
+    ...operationSafety(item.endpoint, item.definition),
     parameters: Object.entries(item.definition.params ?? {}).map(([paramName, param]) => ({
       name: paramName,
       type: param.type,
@@ -2083,11 +2108,7 @@ server.setRequestHandler(ListToolsRequestSchema, async (): Promise<ListToolsResu
       name: TOOL_NAME_BY_ENDPOINT[endpoint.toUpperCase() as EndpointName],
       description: buildToolDescription(endpoint.toUpperCase() as EndpointName, operations ?? []),
       inputSchema: endpointInputSchema(endpoint),
-      annotations: {
-        // schema.operations keys are lowercase here because they come directly from the JSON schema document.
-        readOnlyHint: endpoint === "read",
-        destructiveHint: endpoint === "delete" || endpoint === "execute",
-      },
+      annotations: toolAnnotations(endpoint, operations ?? []),
     })),
 }));
 
@@ -2111,9 +2132,7 @@ function singleCallReason(operation: string): string | undefined {
   const definition = TOOL_BY_OPERATION.get(operation)?.definition;
   if (!definition) return undefined;
   if (definition.requires_confirmation) return "requires confirmation";
-  // Supplied schemas can omit requires_confirmation or set it to false.
-  if (definition.danger_level === "dangerous") return "is dangerous";
-  if (definition.danger_level === "destructive") return "is destructive";
+  if (isHighRisk(definition)) return \`is \${definition.danger_level}\`;
   if (definition.maps_to.startsWith("adapter:set_active_")) return "changes the active tenant for the operations after it";
   return undefined;
 }
