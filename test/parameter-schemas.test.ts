@@ -48,9 +48,9 @@ test("nullable objects and arrays keep nested constraints and use the adapter's 
 test("primitive and structured arrays retain item types, enums and required fields", () => {
   const { metadata } = buildSchemaFromDiscoveryBundle({ bundle });
   const [, , upload, fill] = metadata.operations;
-  assert.deepEqual(upload.params_schema?.properties.paths.items, { type: "string" });
+  assert.deepEqual(upload.params_schema?.properties.paths, { type: "array", items: { type: "string" } });
   assert.ok(fill.params_schema);
-  assert.deepEqual(fill.params_schema.properties.fields.items, fixture.raw_capture.tools[3].inputSchema.properties.fields?.items);
+  assert.deepEqual(fill.params_schema.properties.fields, fixture.raw_capture.tools[3].inputSchema.properties.fields);
   const validate = ajv.compile(fill.params_schema);
   const field = { name: "Title", type: "textbox", ref: "r1", value: "hello" };
   assert.equal(validate({ fields: [field] }), true);
@@ -60,7 +60,7 @@ test("primitive and structured arrays retain item types, enums and required fiel
   assert.equal(validate({}), false);
 });
 
-function buildWith(properties: Record<string, unknown>, definitions = {}) {
+function buildWith(properties: Record<string, unknown>, definitions = {}, required = Object.keys(properties)) {
   const op = bundle.normalized_bundle.operations[1];
   return buildSchemaFromDiscoveryBundle({
     bundle: {
@@ -68,12 +68,52 @@ function buildWith(properties: Record<string, unknown>, definitions = {}) {
       raw_capture: { tools: [{ name: op.source_tool_name, inputSchema: { type: "object", properties, $defs: definitions } }] },
       normalized_bundle: { warnings: [], operations: [{
         ...op, params: Object.keys(properties).map((name) => ({
-          name, original_name: name, type: "object", required: true, source_path: "inputSchema.properties." + name,
+          name, original_name: name, type: "object", required: required.includes(name),
+          source_path: "inputSchema.properties." + name,
         })),
       }] },
     },
   });
 }
+
+const jsonValues = [null, false, true, 0, 1.5, "text", [], {}];
+
+test("a reference to false forbids the parameter alongside an array schema", () => {
+  const { metadata, warnings } = buildWith({
+    blocked: { $ref: "#/$defs/never" }, tags: { type: "array", items: { type: "string" } },
+  }, { never: false }, ["tags"]);
+  const fragment = metadata.operations[0].params_schema;
+  assert.ok(fragment);
+  assert.equal(fragment.properties.blocked, false);
+  assert.deepEqual(warnings, []);
+  const validate = ajv.compile(fragment);
+  assert.equal(validate({ tags: [] }), true);
+  for (const blocked of jsonValues) assert.equal(validate({ tags: [], blocked }), false);
+});
+
+test("a reference to true accepts every JSON value but still requires the parameter", () => {
+  const { metadata, warnings } = buildWith({ anything: { $ref: "#/$defs/any" } }, { any: true });
+  const fragment = metadata.operations[0].params_schema;
+  assert.ok(fragment);
+  assert.equal(fragment.properties.anything, true);
+  assert.deepEqual(warnings, []);
+  const validate = ajv.compile(fragment);
+  assert.equal(validate({}), false);
+  for (const anything of jsonValues) assert.equal(validate({ anything }), true);
+});
+
+test("direct boolean schemas each trigger a fragment without adding the flat fallback type", () => {
+  for (const allowed of [false, true]) {
+    const { schema, metadata, warnings } = buildWith({ forbidden: allowed });
+    const fragment = metadata.operations[0].params_schema;
+    assert.ok(fragment);
+    assert.equal(fragment.properties.forbidden, allowed);
+    assert.deepEqual(warnings, []);
+    assert.deepEqual(schema.operations.read[0].params?.forbidden, { type: "object", required: true });
+    const validate = ajv.compile(fragment);
+    for (const forbidden of jsonValues) assert.equal(validate({ forbidden }), allowed);
+  }
+});
 
 test("nullable scalar types and anyOf/oneOf retain null, without making required keys optional", () => {
   for (const [type, value] of [["integer", 1], ["number", 1.5], ["boolean", false], ["string", "ok"]] as const) {
@@ -108,7 +148,9 @@ test("local item references resolve within the tool and leave no dangling pointe
     },
   );
   assert.equal(schema.operations.read[0].params?.matrix.type, "array");
-  assert.equal(metadata.operations[0].params_schema?.properties.matrix.description, "Matrix");
+  const matrix = metadata.operations[0].params_schema?.properties.matrix;
+  assert.ok(typeof matrix === "object");
+  assert.equal(matrix.description, "Matrix");
   const validate = ajv.compile(metadata.operations[0].params_schema!);
   assert.equal(validate({ matrix: [[1]] }), true);
   assert.equal(validate({ matrix: [[-1]] }), false);
@@ -119,7 +161,7 @@ test("local references decode URI fragments before JSON Pointer escapes", () => 
     { values: { type: "array", items: { $ref: "#/$defs/My%20Type" } } },
     { "My Type": { $ref: "#/$defs/a%7E1b%7E0c" }, "a/b~c": { type: "integer" } },
   );
-  assert.deepEqual(metadata.operations[0].params_schema?.properties.values.items, { type: "integer" });
+  assert.deepEqual(metadata.operations[0].params_schema?.properties.values, { type: "array", items: { type: "integer" } });
 
   // An invalid escape must fail even if the literal token happens to exist.
   const malformed = buildWith({ values: { type: "array", items: { $ref: "#/$defs/%ZZ" } } }, { "%ZZ": true });
@@ -147,7 +189,7 @@ test("draft-07 schema dependencies resolve local references and preserve boolean
     payment: { type: "object", dependencies: { credit_card: { $ref: "#/$defs/billing" }, blocked: false } },
   }, { billing });
   const fragment = metadata.operations[0].params_schema!;
-  assert.deepEqual(fragment.properties.payment.dependentSchemas, { credit_card: billing, blocked: false });
+  assert.deepEqual(fragment.properties.payment, { type: "object", dependentSchemas: { credit_card: billing, blocked: false } });
   const validate = ajv.compile(fragment);
   assert.equal(validate({ payment: {} }), true);
   assert.equal(validate({ payment: { credit_card: "1234" } }), false);
@@ -258,7 +300,7 @@ test("inline nullable arrays remain valid when no raw tool is available", () => 
   const { schema, metadata } = buildSchemaFromDiscoveryBundle({ bundle: inline });
   assert.deepEqual(schema.operations.execute?.[1].params?.fields, { type: "array", required: true });
   const fragment = metadata.operations[3].params_schema!;
-  assert.deepEqual(fragment.properties.fields.items, items);
+  assert.deepEqual(fragment.properties.fields, { type: ["null", "array"], items });
   assert.equal(ajv.compile(fragment)({ fields: null }), true);
 });
 
@@ -308,7 +350,11 @@ test("generated adapter exposes the persisted schema only on named introspection
     assert.ok(op.params_schema);
     assert.deepEqual(operation.params_schema, op.params_schema);
     for (const param of operation.parameters) {
-      if (param.type === "array") assert.deepEqual(param.items, op.params_schema.properties[param.name].items);
+      if (param.type === "array") {
+        const property: Record<string, unknown> | boolean = op.params_schema.properties[param.name];
+        assert.ok(typeof property === "object");
+        assert.deepEqual(param.items, property.items);
+      }
       assert.equal(param.required, op.params_schema.required?.includes(param.name) ?? false);
     }
   }

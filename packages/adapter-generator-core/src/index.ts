@@ -776,11 +776,12 @@ type ParameterSchema = {
   anyOf?: ParameterSchema[];
   oneOf?: ParameterSchema[];
 };
+type ParameterProperties = Record<string, ParameterSchema | boolean>;
 type AdapterProvenance = {
   operations?: Array<{
     operation_name: string;
     param_mappings?: Record<string, string>;
-    params_schema?: { properties: Record<string, ParameterSchema> };
+    params_schema?: { properties: ParameterProperties };
   }>;
 };
 const adapterProvenance = provenance as unknown as AdapterProvenance;
@@ -790,13 +791,16 @@ function parameterDetails(definition: OperationDefinition, useCapture = true) {
     ? adapterProvenance.operations?.find((entry) => entry.operation_name === definition.name)?.params_schema?.properties
     : undefined;
   const entries = Object.entries(definition.params ?? {});
-  const properties = Object.fromEntries(entries.map(([name, { required, ...flat }]) => [
+  const properties: ParameterProperties = Object.fromEntries(entries.map(([name, { required, ...flat }]) => [
     name, captured && Object.hasOwn(captured, name) ? captured[name] : flat,
   ]));
   const parameters = entries.map(([name, param]) => {
-    const schema = properties[name] as ParameterSchema;
-    const alternatives = schema.anyOf ?? schema.oneOf;
-    const items = schema.items ?? alternatives?.find((branch) => branch.type === "array")?.items;
+    const schema = properties[name];
+    let items: unknown;
+    if (typeof schema !== "boolean") {
+      const alternatives = schema.anyOf ?? schema.oneOf;
+      items = schema.items ?? alternatives?.find((branch) => branch.type === "array")?.items;
+    }
     return {
       name, type: param.type, required: Boolean(param.required),
       description: param.description, default: param.default, enum: param.enum,

@@ -300,7 +300,7 @@ export interface SchemaBuildOutput {
       /** JSON Schema for named introspection. Adapter ParameterDefinition is closed. */
       params_schema?: {
         type: "object";
-        properties: Record<string, Record<string, unknown>>;
+        properties: Record<string, Record<string, unknown> | boolean>;
         required?: string[];
       };
     }>;

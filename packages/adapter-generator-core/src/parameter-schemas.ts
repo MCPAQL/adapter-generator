@@ -24,7 +24,8 @@ export function indexInputSchemas(tools?: unknown[]): Map<string, Schema> {
 }
 
 // An adapter parameter has one type. Never guess between multiple non-null alternatives.
-function parameterType(schema: Schema, fallback: string): string {
+function parameterType(schema: Schema | boolean, fallback: string): string {
+  if (typeof schema === "boolean") return fallback;
   const alternatives = schema.anyOf ?? schema.oneOf;
   const type = schema.type ?? (Array.isArray(alternatives) && alternatives.length === 2
     ? alternatives.map((branch) => isObject(branch) ? branch.type : undefined)
@@ -152,10 +153,10 @@ function hasDetails(schema: Schema): boolean {
   ].some((key) => schema[key] !== undefined);
 }
 
-function parameterSource(raw: unknown, param: DiscoveryParam): Schema | undefined {
+function parameterSource(raw: unknown, param: DiscoveryParam): Schema | boolean | undefined {
   if (isObject(raw) && Object.hasOwn(raw, param.original_name)) {
     const schema = raw[param.original_name];
-    if (isObject(schema)) return schema;
+    if (isObject(schema) || typeof schema === "boolean") return schema;
   }
   // For inline schemas the normalized required flag describes the containing
   // object. Only an array of nested property names belongs on the value schema.
@@ -171,17 +172,16 @@ export function buildOperationParams(
   if (!operation.params.length) return { params: undefined };
   const project = schemaProjector(inputSchema ?? {});
   const params: Array<[string, AdapterParam]> = [];
-  const properties: Array<[string, Schema]> = [];
+  const properties: Array<[string, Schema | boolean]> = [];
   const required: string[] = [];
   let includeSchema = false;
   let failed = false;
   for (const param of operation.params) {
     const source = parameterSource(inputSchema?.properties, param);
-    let schema: Schema = {};
-    if (source && !failed) {
+    let schema: Schema | boolean = {};
+    if (source !== undefined && !failed) {
       try {
-        const projected = project(source);
-        if (isObject(projected)) schema = projected;
+        schema = project(source);
       } catch (error) {
         if (!(error instanceof SchemaError)) throw error;
         // A partial fragment would silently accept values that the upstream rejects.
@@ -193,23 +193,28 @@ export function buildOperationParams(
       }
     }
     const fallback = typeof param.type === "string" ? param.type : "object";
-    const type = parameterType(failed && source ? source : schema, fallback);
+    const type = parameterType(failed && source !== undefined ? source : schema, fallback);
     const flat: AdapterParam = { type };
     if (param.required) {
       flat.required = true;
       required.push(param.name);
     }
-    includeSchema ||= hasDetails(schema);
-    if (!schema.type && !schema.anyOf && !schema.oneOf && !schema.allOf && JSON_TYPES.has(type)) schema.type = type;
+    // Boolean schemas are complete. Only object schemas can inherit flat keywords.
+    if (typeof schema === "boolean") {
+      includeSchema = true;
+    } else {
+      includeSchema ||= hasDetails(schema);
+      if (!schema.type && !schema.anyOf && !schema.oneOf && !schema.allOf && JSON_TYPES.has(type)) schema.type = type;
+    }
     for (const key of ["description", "default", "minimum", "maximum", "pattern", "format"] as const) {
       const value = param[key];
       if (value === undefined) continue;
       Object.assign(flat, { [key]: value });
-      schema[key] = value;
+      if (typeof schema !== "boolean") schema[key] = value;
     }
     // The adapter spec only permits string enums. The raw schema can also contain null.
     if (param.enum?.length) {
-      schema.enum ??= param.enum;
+      if (typeof schema !== "boolean") schema.enum ??= param.enum;
       const strings = param.enum.filter((value) => typeof value === "string");
       if (strings.length) flat.enum = strings;
     }
