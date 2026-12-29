@@ -111,7 +111,14 @@ test("a READ batch runs in order on one upstream and reports each result", async
   assert.equal(batch.results[1].result.data.structured_content.pid, batch.results[2].result.data.structured_content.pid);
   assert.equal(batch.results[3].result.error.code, "NOT_FOUND_OPERATION");
   // An EXECUTE operation inside a READ batch is routed per operation and refused.
-  assert.equal(batch.results[4].result.error.code, "VALIDATION_WRONG_ENDPOINT");
+  assert.deepEqual(batch.results[4].result, {
+    success: false,
+    error: {
+      code: "VALIDATION_ENDPOINT_MISMATCH",
+      message: "Operation 'crash' must be called via mcp_aql_execute, not mcp_aql_read",
+      details: { operation: "crash", expected_endpoint: "EXECUTE", actual_endpoint: "READ" },
+    },
+  });
   assert.equal(batch.results[5].result.error.code, "VALIDATION_MISSING_OPERATION");
   assert.deepEqual(batch.summary, { total: 6, succeeded: 3, failed: 3 });
 });
