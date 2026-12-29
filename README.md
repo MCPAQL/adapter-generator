@@ -5,9 +5,11 @@ CLI and reusable generation logic for MCP-AQL adapter packages.
 ## Packages
 
 - `@mcpaql/adapter-generator` provides the Node.js CLI commands:
-  - `mcpaql-schema-build --input <discovery-bundle.json> --out <directory> [--overrides <overrides.json>]`
-  - `mcpaql-generate-adapter --input <adapter-schema.json> --out <package-directory> [--provenance <adapter-provenance.json>]`
+  - `mcpaql-schema-build --input <discovery-bundle.json> --out <directory> [--overrides <overrides.json>] [--allowed-env-vars <list>]`
+  - `mcpaql-generate-adapter --input <adapter-schema.json> --out <package-directory> [--provenance <adapter-provenance.json>] [--allowed-env-vars <list>]`
 - `@mcpaql/adapter-generator-core` provides the browser/Worker-safe core logic used by the CLI.
+
+Generated adapters require Node.js 20.10.0 or newer for JSON import attributes.
 
 ## Core API
 
@@ -20,18 +22,36 @@ import {
 } from "@mcpaql/adapter-generator-core";
 ```
 
-`buildSchemaFromDiscoveryBundle({ bundle, overrides, generatedAt })` accepts an in-memory discovery bundle and optional overrides, then returns the same `SchemaBuildOutput` shape written by the CLI.
+`buildSchemaFromDiscoveryBundle({ bundle, overrides, generatedAt, allowedEnvVars })` accepts an in-memory discovery bundle and optional overrides, then returns the same `SchemaBuildOutput` shape written by the CLI.
 
-`generateAdapterPackage({ schema, provenance, generatedAt })` accepts an in-memory adapter schema and optional provenance object, then returns:
+`generateAdapterPackage({ schema, provenance, generatedAt, allowedEnvVars })` accepts an in-memory adapter schema and optional provenance object, then returns:
 
 ```ts
 {
   packageName: string;
+  envVars: string[];
   files: Array<{ path: string; content: string }>;
 }
 ```
 
 The core package does not import Node-only APIs such as `fs`, `path`, or `child_process`. The root CLI package is responsible for reading inputs from disk and writing returned file payloads to the output directory.
+
+## Reviewing upstream environment access
+
+Before running an unfamiliar adapter, review `target.base_url` or the stdio command and the `env_vars` list printed by both CLIs. The schema builder also records these names in `schema-build-report.json` and `adapter-provenance.json`. The generator checks the current schema even when you supply older provenance.
+
+The list covers exact `${env:NAME}` references in HTTP headers and stdio `env` values, plus `auth.token_env`, `tenancy.default_env` and stdio `env_passthrough`. A string like `prefix-${env:NAME}` stays literal. The generator never resolves the references. The generated adapter reads them at connection or spawn time and rejects new names until you regenerate it.
+
+For untrusted inputs, set an operator allowlist on both steps. Include every upstream variable, including the bearer token if configured.
+
+```sh
+mcpaql-schema-build --input bundle.json --out schema --allowed-env-vars 'API_TOKEN,PROJECT_*'
+mcpaql-generate-adapter --input schema/adapter-schema.json --out adapter --allowed-env-vars 'API_TOKEN,PROJECT_*'
+```
+
+Both core functions accept the equivalent `allowedEnvVars: ["API_TOKEN", "PROJECT_*"]`. A schema can further restrict access with `auth.allowed_env_vars`, copied from `source.auth.allowed_env_vars` during schema build. Use `"type": "none"` for an allowlist without bearer auth. Names and prefixes are case-sensitive. Only a trailing `*` after a nonempty prefix is supported. An empty list (`--allowed-env-vars ''`) forbids all schema-selected reads.
+
+Without an operator list, ordinary variable names remain available. Common credentials such as `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN` and `OPENAI_API_KEY` require an exact operator entry, even if the schema or a prefix permits them. This safeguard covers a limited set of names. Use an explicit list for other secrets and review any executable or template before running it.
 
 ## Tenant-scoped upstreams
 

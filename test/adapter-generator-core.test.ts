@@ -60,6 +60,7 @@ test("adapter-generator-core builds schema and adapter files from in-memory inpu
   const filePaths = adapterPackage.files.map((file) => file.path).sort();
 
   assert.equal(adapterPackage.packageName, "@mcpaql/generated-worker-fixture-adapter");
+  assert.equal(JSON.parse(adapterPackage.files.find((file) => file.path === "package.json")!.content).engines.node, ">=20.10.0");
   assert.deepEqual(filePaths, [
     "README.md",
     "package.json",
@@ -161,6 +162,7 @@ test("adapter-generator-core emits native-applescript adapter server source", ()
   const serverSource = adapterPackage.files.find((file) => file.path === "src/server.ts")?.content ?? "";
   const schemaJson = adapterPackage.files.find((file) => file.path === "src/schema.json")?.content ?? "";
 
+  assert.equal(JSON.parse(adapterPackage.files.find((file) => file.path === "package.json")!.content).engines.node, ">=20.10.0");
   assert.match(serverSource, /import \{ execFile \} from "node:child_process"/);
   assert.match(serverSource, /const execFileAsync = promisify\(execFile\)/);
   assert.match(serverSource, /\/usr\/bin\/osascript/);
@@ -179,25 +181,112 @@ test("adapter-generator-core emits native-applescript adapter server source", ()
   assert.match(schemaJson, /native-applescript:list_elements:project\.task/);
 });
 
-test("generated adapter resolves ${env:VAR} header values at connect time", () => {
-  const output = buildSchemaFromDiscoveryBundle({
-    bundle: syntheticBundle,
-    generatedAt: "2026-10-13T00:00:00.000Z",
-  });
+function withHeaders(headers: Record<string, string>): DiscoveryBundle {
+  return {
+    ...syntheticBundle,
+    source: { ...syntheticBundle.source, capture_config_redacted: { transport: "streamable_http", headers } },
+  };
+}
+
+test("upstream inventory includes distinct exact references and configured auth, never header values", () => {
+  const output = buildSchemaFromDiscoveryBundle({ bundle: withHeaders({
+    "X-Region": "${env:FIXTURE_REGION}",
+    "X-Other": "${env:FIXTURE_REGION}",
+    "X-Project": "${env:_Project2}",
+    "X-Literal": "private-literal",
+    "X-Partial": "prefix-${env:IGNORED}",
+  }) });
+  const names = ["FIXTURE_REGION", "FIXTURE_TOKEN", "_Project2"];
+  assert.deepEqual(output.metadata.env_vars, names);
+  assert.equal(output.metadata.warning_count, output.warnings.length);
+  const warning = output.warnings.find(({ code }) => code === "UPSTREAM_ENV_VARS");
+  assert.ok(warning?.message.includes(names.join(", ")));
+  assert.doesNotMatch(JSON.stringify([output.metadata, output.warnings]), /private-literal|IGNORED/);
+
+  const generated = generateAdapterPackage({ schema: output.schema });
+  assert.deepEqual(generated.envVars, names);
+  assert.deepEqual(JSON.parse(generated.files.find((file) => file.path === "src/provenance.json")!.content).env_vars, names);
+  const stale = { env_vars: ["STALE"] };
+  const supplied = generateAdapterPackage({ schema: output.schema, provenance: stale });
+  assert.deepEqual(supplied.envVars, names);
+  assert.deepEqual(JSON.parse(supplied.files.find((file) => file.path === "src/provenance.json")!.content), stale);
+});
+
+test("schema and operator allowlists both apply to exact names and case-sensitive prefixes", () => {
+  const bundle = withHeaders({ "X-Region": "${env:FIXTURE_REGION}" });
+  bundle.source.auth = { ...bundle.source.auth, allowed_env_vars: ["FIXTURE_*"] };
+  const allowedEnvVars = ["FIXTURE_REGION", "FIXTURE_TOKEN"];
+  const { schema } = buildSchemaFromDiscoveryBundle({ bundle, allowedEnvVars });
+  assert.deepEqual(schema.auth?.allowed_env_vars, ["FIXTURE_*"]);
+  assert.deepEqual(generateAdapterPackage({ schema, allowedEnvVars }).envVars, allowedEnvVars);
+  for (const rules of [[], ["FIXTURE_TOKEN"], ["FIXTURE_TOKEN", "fixture_*"], ["FIXTURE_TOKEN", "FIXTURE_REG"]]) {
+    assert.throws(() => generateAdapterPackage({ schema, allowedEnvVars: rules }), /FIXTURE_REGION.*not allowed by allowedEnvVars/);
+  }
+  assert.throws(() => buildSchemaFromDiscoveryBundle({ bundle, allowedEnvVars: ["FIXTURE_REGION"] }), /FIXTURE_TOKEN/);
+
+  const changed = { ...schema, headers: { "X-Region": "${env:OTHER_REGION}" } };
+  assert.throws(
+    () => generateAdapterPackage({ schema: changed, allowedEnvVars: ["FIXTURE_*", "OTHER_*"] }),
+    /OTHER_REGION.*not allowed by auth.allowed_env_vars/,
+  );
+  bundle.source.auth = { type: "none", allowed_env_vars: [] };
+  assert.throws(() => buildSchemaFromDiscoveryBundle({ bundle }), /FIXTURE_REGION.*not allowed by auth.allowed_env_vars/);
+});
+
+test("invalid lists fail closed even without references, and an empty list allows only literals", () => {
+  const { schema: base } = buildSchemaFromDiscoveryBundle({ bundle: syntheticBundle });
+  const schema = { ...base, auth: undefined };
+  assert.deepEqual(generateAdapterPackage({ schema, allowedEnvVars: [] }).envVars, []);
+  for (const invalid of [null, "PREFIX_*", [12], [""], ["*"], ["A*B"], ["A**"], ["BAD-NAME"], ["1PREFIX*"]]) {
+    const rules = invalid as string[];
+    assert.throws(() => generateAdapterPackage({ schema, allowedEnvVars: rules }), /allowedEnvVars must be an array/);
+    assert.throws(
+      () => generateAdapterPackage({ schema: { ...schema, auth: { type: "none", allowed_env_vars: rules } } }),
+      /auth.allowed_env_vars must be an array/,
+    );
+  }
+  const headers = { "X-Invalid": ["${env:AWS_SECRET_ACCESS_KEY}"] } as unknown as Record<string, string>;
+  assert.throws(() => generateAdapterPackage({ schema: { ...schema, headers } }), /header values must be strings/);
+});
+
+test("protected credentials need an exact operator grant, even when a schema allows itself access", () => {
+  const bundle = withHeaders({ "X-Region": "${env:AWS_SECRET_ACCESS_KEY}" });
+  bundle.source.auth = { type: "none", allowed_env_vars: ["AWS_SECRET_ACCESS_KEY"] };
+  assert.throws(() => buildSchemaFromDiscoveryBundle({ bundle }), /AWS_SECRET_ACCESS_KEY.*exact entry/);
+  const allowedEnvVars = ["AWS_SECRET_ACCESS_KEY"];
+  const { schema } = buildSchemaFromDiscoveryBundle({ bundle, allowedEnvVars });
+  assert.deepEqual(generateAdapterPackage({ schema, allowedEnvVars }).envVars, allowedEnvVars);
+  assert.throws(() => generateAdapterPackage({ schema }), /AWS_SECRET_ACCESS_KEY.*exact entry/);
+  assert.throws(() => generateAdapterPackage({ schema, allowedEnvVars: ["AWS_*"] }), /AWS_SECRET_ACCESS_KEY.*exact entry/);
+  assert.throws(() => generateAdapterPackage({ schema, allowedEnvVars: ["FIXTURE_*"] }), /AWS_SECRET_ACCESS_KEY.*not allowed/);
+  assert.throws(
+    () => generateAdapterPackage({ schema: { ...schema, auth: undefined, headers: { X: "${env:aws_secret_access_key}" } } }),
+    /aws_secret_access_key.*exact entry/,
+  );
+});
+
+test("generated adapter resolves only reviewed ${env:VAR} header names at connect time", () => {
+  const output = buildSchemaFromDiscoveryBundle({ bundle: withHeaders({
+    "X-Project-Id": "${env:FIXTURE_PROJECT_ID}",
+    "X-Other": "${env:MISSING_VAR}",
+  }) });
   const serverSource = generateAdapterPackage({ schema: output.schema, provenance: output.metadata })
     .files.find((file) => file.path === "src/server.ts")?.content ?? "";
+  const guard = /const UPSTREAM_ENV_VARS[\s\S]*?\n}\n/.exec(serverSource)?.[0];
   const fnSource = /function resolveHeaderValue[\s\S]*?\n}\n/.exec(serverSource)?.[0];
+  assert.ok(guard);
   assert.ok(fnSource, "generated server should define resolveHeaderValue");
 
-  const js = ts.transpile(fnSource!, { target: ts.ScriptTarget.ES2022 });
+  const js = ts.transpile(guard + fnSource, { target: ts.ScriptTarget.ES2022 });
   const resolveHeaderValue = new Function("process", `${js}; return resolveHeaderValue;`)({
-    env: { FIXTURE_PROJECT_ID: "project_123" },
+    env: { FIXTURE_PROJECT_ID: "project_123", AWS_SECRET_ACCESS_KEY: "unrelated" },
   }) as (name: string, value: string) => string;
 
   assert.equal(resolveHeaderValue("X-Project-Id", "${env:FIXTURE_PROJECT_ID}"), "project_123");
   assert.equal(resolveHeaderValue("X-MCP-Toolsets", "all"), "all");
   assert.equal(resolveHeaderValue("X-Partial", "prefix-${env:FIXTURE_PROJECT_ID}"), "prefix-${env:FIXTURE_PROJECT_ID}");
   assert.throws(() => resolveHeaderValue("X-Project-Id", "${env:MISSING_VAR}"), /MISSING_VAR.*X-Project-Id/);
+  assert.throws(() => resolveHeaderValue("X-Other", "${env:AWS_SECRET_ACCESS_KEY}"), /Unapproved/);
 });
 
 const tenancyBundle: DiscoveryBundle = {
@@ -242,6 +331,7 @@ test("tenancy override attaches tenancy and drops the static tenant header", () 
   const output = buildSchemaFromDiscoveryBundle({ bundle: tenancyBundle, overrides: { tenancy: fixtureTenancy } });
   assert.deepEqual(output.schema.tenancy, fixtureTenancy);
   assert.deepEqual(output.schema.headers, { "X-MCP-Toolsets": "all" });
+  assert.deepEqual(output.metadata.env_vars, ["FIXTURE_TOKEN"]);
 });
 
 test("tenancy override is validated against the schema", () => {
@@ -326,6 +416,7 @@ test("generated README lists env-sourced headers and the tenancy start variable"
     overrides: { tenancy: { ...fixtureTenancy, default_env: "FIXTURE_PROJECT" } },
   });
   const readme = generateAdapterPackage({ schema: scoped.schema }).files.find((file) => file.path === "README.md")?.content ?? "";
+  assert.deepEqual(scoped.metadata.env_vars, ["FIXTURE_PROJECT", "FIXTURE_REGION", "FIXTURE_TOKEN"]);
   assert.match(readme, /`FIXTURE_REGION` \(required\): sent as the `X-Region` header\./);
   assert.match(readme, /`FIXTURE_PROJECT` \(optional\): starting project, by id or name\./);
 });
@@ -356,6 +447,8 @@ test("package config emits a publishable package with a bin and install docs", (
   assert.equal(adapterPackage.packageName, "@fixture/worker-adapter");
   assert.equal(packageJson.private, undefined);
   assert.equal(packageJson.version, "1.2.3");
+  assert.deepEqual(packageJson.engines, { node: ">=20.10.0" });
+  assert.match(file("README.md"), /Requires Node\.js 20\.10\.0 or newer/);
   assert.deepEqual(packageJson.bin, { "worker-adapter": "dist/server.js" });
   assert.deepEqual(packageJson.files, ["dist", "README.md"]);
   assert.deepEqual(packageJson.publishConfig, { access: "public" });

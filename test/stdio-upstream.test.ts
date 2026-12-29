@@ -92,6 +92,24 @@ test("schema builder emits a stdio target without auth or headers", () => {
   assert.equal(schema.headers, undefined);
 });
 
+test("stdio inventories and limits parent references and passthrough, excluding child keys and literals", () => {
+  const overrides = { stdio: { env: { CHILD: "${env:FIXTURE_SOURCE}", LITERAL: "private-literal" } } };
+  const { schema, metadata, warnings } = buildSchemaFromDiscoveryBundle({ bundle: stdioBundle, overrides });
+  const names = ["FIXTURE_PASS", "FIXTURE_SOURCE"];
+  assert.deepEqual(metadata.env_vars, names);
+  assert.doesNotMatch(JSON.stringify([metadata, warnings]), /CHILD|LITERAL|private-literal/);
+  const generated = generateAdapterPackage({ schema, allowedEnvVars: ["FIXTURE_*"] });
+  assert.deepEqual(generated.envVars, names);
+  assert.equal(JSON.parse(generated.files.find((file) => file.path === "package.json")!.content).engines.node, ">=20.10.0");
+  assert.match(generated.files.find((file) => file.path === "README.md")!.content, /Requires Node\.js 20\.10\.0 or newer/);
+  assert.throws(() => generateAdapterPackage({ schema, allowedEnvVars: ["FIXTURE_SOURCE"] }), /FIXTURE_PASS.*not allowed/);
+  assert.throws(() => generateAdapterPackage({ schema, allowedEnvVars: ["FIXTURE_PASS"] }), /FIXTURE_SOURCE.*not allowed/);
+  assert.throws(
+    () => buildSchemaFromDiscoveryBundle({ bundle: stdioBundle, overrides: { stdio: { env_passthrough: ["AWS_SECRET_ACCESS_KEY"] } } }),
+    /AWS_SECRET_ACCESS_KEY.*exact entry/,
+  );
+});
+
 test("schema builder reads launch fields from an interrogation-style transport object", () => {
   const bundle: DiscoveryBundle = {
     ...stdioBundle,
@@ -155,10 +173,12 @@ test("stdio adapters import the stdio client and none of the HTTP auth runtime",
 
 test("stdio child environment is the SDK default plus declared variables only", () => {
   const source = serverSource(stdioBundle);
+  const guard = /const UPSTREAM_ENV_VARS[\s\S]*?\n}\n/.exec(source)?.[0];
+  assert.ok(guard);
   const functions = ["resolveStdioTarget", "resolveChildEnvValue", "buildChildEnvironment"]
     .map((name) => new RegExp(`function ${name}[\\s\\S]*?\\n}\\n`).exec(source)?.[0])
     .join("\n");
-  const js = ts.transpile(functions, { target: ts.ScriptTarget.ES2022 });
+  const js = ts.transpile(guard + functions, { target: ts.ScriptTarget.ES2022 });
   const { schema } = buildSchemaFromDiscoveryBundle({ bundle: stdioBundle });
   const build = (env: Record<string, string>) =>
     (new Function("schema", "process", "getDefaultEnvironment", `${js}; return buildChildEnvironment;`)(
@@ -173,6 +193,8 @@ test("stdio child environment is the SDK default plus declared variables only", 
     FIXTURE_SECRET: "s",
   });
   assert.throws(() => build({}), /FIXTURE_SOURCE.*FIXTURE_SECRET/);
+  schema.target.stdio!.env_passthrough = ["UNRELATED_SECRET"];
+  assert.throws(() => build({ UNRELATED_SECRET: "x" }), /Unapproved/);
 });
 
 test("stdio README documents the launch command and child environment", () => {

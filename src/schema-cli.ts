@@ -7,12 +7,13 @@ async function main(): Promise<void> {
   const outDir = args.out;
 
   if (!input || !outDir) {
-    throw new Error("Usage: mcpaql-schema-build --input <discovery-bundle.json> --out <directory> [--overrides <overrides.json>]");
+    throw new Error("Usage: mcpaql-schema-build --input <discovery-bundle.json> --out <directory> [--overrides <overrides.json>] [--allowed-env-vars <names-or-prefixes>]");
   }
 
   const output = await buildSchemaFromBundle({
     bundlePath: input,
     overridesPath: args.overrides,
+    allowedEnvVars: args.allowedEnvVars,
   });
   await persistSchemaBuild(output, outDir);
 
@@ -20,6 +21,7 @@ async function main(): Promise<void> {
     JSON.stringify(
       {
         out_dir: outDir,
+        env_vars: output.metadata.env_vars,
         operation_count: output.metadata.operation_count,
         warning_count: output.metadata.warning_count,
       },

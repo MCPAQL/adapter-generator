@@ -42,6 +42,7 @@ export interface AdapterPackageFile {
 
 export interface AdapterPackageContents {
   packageName: string;
+  envVars: string[];
   files: AdapterPackageFile[];
 }
 
@@ -199,6 +200,7 @@ function toSchemaOperation(operation: DiscoveryOperation): AdapterSchemaOperatio
 }
 
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const ENV_REFERENCE_PATTERN = /^\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/;
 const REDACTED = "<redacted>";
 
 function stringArray(value: unknown, label: string): string[] | undefined {
@@ -338,6 +340,8 @@ export function buildSchemaFromDiscoveryBundle(options: {
   bundle: DiscoveryBundle;
   overrides?: SchemaBuildOverrides;
   generatedAt?: string;
+  /** Operator policy for upstream environment reads, independent of the bundle. */
+  allowedEnvVars?: readonly string[];
 }): SchemaBuildOutput {
   const bundle = options.bundle;
   const overrides = options.overrides;
@@ -376,6 +380,7 @@ export function buildSchemaFromDiscoveryBundle(options: {
   });
   const adapterName = overrides?.adapter?.name ?? `${bundle.source.name}-adapter`;
   const tokenEnv = overrides?.adapter?.token_env ?? bundle.source.auth.token_env;
+  const schemaAllowlist = bundle.source.auth.allowed_env_vars;
 
   const captureConfig = bundle.source.capture_config_redacted;
   const isNativeTransport = captureConfig?.transport === "native-applescript"
@@ -443,8 +448,9 @@ export function buildSchemaFromDiscoveryBundle(options: {
             header: "Authorization",
             prefix: "Bearer ",
             token_env: tokenEnv,
+            ...(schemaAllowlist !== undefined ? { allowed_env_vars: schemaAllowlist } : {}),
           }
-        : undefined,
+        : schemaAllowlist !== undefined ? { type: "none", allowed_env_vars: schemaAllowlist } : undefined,
     ...(headers && Object.keys(headers).length > 0 ? { headers } : {}),
     ...(tenancy ? { tenancy } : {}),
     operations: {
@@ -472,6 +478,14 @@ export function buildSchemaFromDiscoveryBundle(options: {
         },
       ]
     : [];
+  const { names: envVars } = checkedEnvironment(schema, options.allowedEnvVars);
+  if (envVars.length > 0) {
+    builderWarnings.push({
+      code: "UPSTREAM_ENV_VARS",
+      severity: "warning",
+      message: `Review upstream access to ${envVars.join(", ")} before running the adapter.`,
+    });
+  }
   const warnings = [...bundle.normalized_bundle.warnings, ...builderWarnings];
 
   return {
@@ -481,6 +495,7 @@ export function buildSchemaFromDiscoveryBundle(options: {
       source_server_name: bundle.source.server?.name,
       source_server_version: bundle.source.server?.version,
       source_capture_name: bundle.source.name,
+      env_vars: envVars,
       warning_count: warnings.length,
       operation_count: operations.length,
       ...(excludedOperations.length > 0 ? { excluded_operations: excludedOperations } : {}),
@@ -532,31 +547,87 @@ function validatePackageConfig(config: AdapterPackageConfig): void {
   }
 }
 
-/** Env vars a generated adapter reads: [variable, required, description]. */
-function adapterEnvVars(schema: AdapterSchemaDocument): Array<[string, boolean, string]> {
-  const vars: Array<[string, boolean, string]> = [];
-  if (schema.auth?.type === "bearer") {
-    vars.push([schema.auth.token_env ?? "UPSTREAM_BEARER_TOKEN", true, "upstream API token"]);
+type EnvReference = [name: string, required: boolean, description: string];
+
+/** Schema-selected upstream reads only. Never resolve a value in the generator. */
+function adapterEnvVars(schema: AdapterSchemaDocument): EnvReference[] {
+  const vars: EnvReference[] = [];
+  if (schema.target.transport === "native-applescript") return vars;
+  if (schema.target.transport === "stdio") {
+    const stdio = schema.target.stdio;
+    for (const [name, value] of Object.entries(stdio?.env ?? {})) {
+      if (typeof value !== "string") throw new Error("stdio env values must be strings.");
+      const variable = ENV_REFERENCE_PATTERN.exec(value)?.[1];
+      if (variable) vars.push([variable, true, `passed to the upstream as \`${name}\``]);
+    }
+    for (const name of stringArray(stdio?.env_passthrough, "env_passthrough") ?? []) {
+      vars.push([name, false, "passed through to the upstream process"]);
+    }
+    return vars;
+  }
+  if (schema.auth?.type === "bearer" && schema.auth.token_env !== undefined) {
+    vars.push([schema.auth.token_env, true, "upstream API token"]);
   }
   for (const [name, value] of Object.entries(schema.headers ?? {})) {
-    const variable = /^\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value)?.[1];
+    if (typeof value !== "string") throw new Error("Upstream header values must be strings.");
+    const variable = ENV_REFERENCE_PATTERN.exec(value)?.[1];
     if (variable) vars.push([variable, true, `sent as the \`${name}\` header`]);
   }
-  if (schema.tenancy?.default_env) {
+  if (schema.tenancy?.default_env !== undefined) {
     vars.push([schema.tenancy.default_env, false, `starting ${schema.tenancy.noun}, by id or name`]);
-  }
-  for (const [name, value] of Object.entries(schema.target.stdio?.env ?? {})) {
-    const variable = /^\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value)?.[1];
-    if (variable) vars.push([variable, true, `passed to the upstream as \`${name}\``]);
-  }
-  for (const name of schema.target.stdio?.env_passthrough ?? []) {
-    vars.push([name, false, "passed through to the upstream process"]);
   }
   return vars;
 }
 
-function buildInstallSection(schema: AdapterSchemaDocument, config: AdapterPackageConfig): string {
-  const vars = adapterEnvVars(schema);
+// Common ambient credentials require an exact operator grant. An untrusted schema
+// cannot grant itself access, even when it supplies its own allowlist.
+const PROTECTED_ENV_VARS = new Set([
+  "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN",
+  "AZURE_CLIENT_SECRET", "GOOGLE_APPLICATION_CREDENTIALS", "GITHUB_TOKEN", "GH_TOKEN",
+  "NPM_TOKEN", "NODE_AUTH_TOKEN", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "SSH_PRIVATE_KEY",
+  "DATABASE_URL",
+]);
+
+function checkAllowlist(names: string[], rules: readonly string[] | undefined, label: string): void {
+  if (rules === undefined) return;
+  if (!Array.isArray(rules) || rules.some((rule) =>
+    typeof rule !== "string" || !ENV_NAME_PATTERN.test(rule.endsWith("*") ? rule.slice(0, -1) : rule)
+  )) {
+    throw new Error(`${label} must be an array of environment variable names or nonempty prefixes ending in '*'.`);
+  }
+  for (const name of names) {
+    if (!rules.some((rule) => rule.endsWith("*") ? name.startsWith(rule.slice(0, -1)) : name === rule)) {
+      throw new Error(`Upstream environment variable '${name}' is not allowed by ${label}.`);
+    }
+  }
+}
+
+function checkedEnvironment(schema: AdapterSchemaDocument, allowedEnvVars?: readonly string[]) {
+  const references = adapterEnvVars(schema);
+  const names = new Set<string>();
+  for (const [name] of references) {
+    if (typeof name !== "string" || !ENV_NAME_PATTERN.test(name)) {
+      throw new Error("Invalid upstream environment variable name.");
+    }
+    names.add(name);
+  }
+  const sorted = [...names].sort();
+  checkAllowlist(sorted, schema.auth?.allowed_env_vars, "auth.allowed_env_vars");
+  checkAllowlist(sorted, allowedEnvVars, "allowedEnvVars");
+  for (const name of sorted) {
+    if (PROTECTED_ENV_VARS.has(name.toUpperCase()) && !allowedEnvVars?.includes(name)) {
+      throw new Error(`Protected environment variable '${name}' requires an exact entry in allowedEnvVars (--allowed-env-vars).`);
+    }
+  }
+  return { names: sorted, references };
+}
+
+function describeEnvironment(vars: EnvReference[]): string {
+  const lines = vars.map(([name, required, description]) => `- \`${name}\` (${required ? "required" : "optional"}): ${description}.`);
+  return lines.length > 0 ? `\n${lines.join("\n")}\n` : "";
+}
+
+function buildInstallSection(vars: EnvReference[], config: AdapterPackageConfig): string {
   const env = Object.fromEntries(vars.filter(([, required]) => required).map(([variable]) => [variable, "..."]));
   const serverKey = binName(config);
   const clientConfig = JSON.stringify(
@@ -565,7 +636,6 @@ function buildInstallSection(schema: AdapterSchemaDocument, config: AdapterPacka
     2,
   );
   const claudeEnv = Object.keys(env).map((variable) => `-e ${variable}=... `).join("");
-  const varLines = vars.map(([variable, required, description]) => `- \`${variable}\` (${required ? "required" : "optional"}): ${description}.`);
   return `## Install
 
 Add the adapter to any MCP client; \`npx\` downloads and runs it, with nothing to clone or build:
@@ -579,7 +649,7 @@ Or, in Claude Code:
 \`\`\`bash
 claude mcp add ${serverKey} ${claudeEnv}-- npx -y ${config.name}
 \`\`\`
-${varLines.length > 0 ? `\n${varLines.join("\n")}\n` : ""}
+${describeEnvironment(vars)}
 `;
 }
 
@@ -642,11 +712,14 @@ function resultShapingSection(schema: AdapterSchemaDocument): string {
   return `${lines.join("\n")}\n`;
 }
 
-function buildRunningSection(schema: AdapterSchemaDocument): string {
+// All transports emit JSON import attributes in the generated server.
+const MIN_NODE_VERSION = "20.10.0";
+
+function buildRunningSection(schema: AdapterSchemaDocument, vars: EnvReference[]): string {
   if (schema.target.transport === "native-applescript") {
     return `## Running
 
-Requires Node.js 20 or newer and macOS with the target application installed.
+Requires Node.js ${MIN_NODE_VERSION} or newer and macOS with the target application installed.
 
 This adapter executes operations locally via \`osascript\` (AppleScript/JXA).
 No network configuration is required.
@@ -662,12 +735,9 @@ npm run start
 
   if (schema.target.transport === "stdio" && schema.target.stdio) {
     const launch = [schema.target.stdio.command, ...(schema.target.stdio.args ?? [])].join(" ");
-    const varLines = adapterEnvVars(schema).map(
-      ([variable, required, description]) => `- \`${variable}\` (${required ? "required" : "optional"}): ${description}.`,
-    );
     return `## Running
 
-Requires Node.js 20 or newer.
+Requires Node.js ${MIN_NODE_VERSION} or newer.
 
 On the first call, this adapter starts its upstream MCP server as a child process and keeps it running:
 
@@ -676,7 +746,7 @@ ${launch}
 \`\`\`
 
 The child receives a minimal environment (the MCP SDK default) plus only the variables listed below. Its stderr goes to the adapter's stderr.
-${varLines.length > 0 ? `\n${varLines.join("\n")}\n` : ""}
+${describeEnvironment(vars)}
 \`\`\`bash
 npm install
 npm run start
@@ -685,30 +755,12 @@ npm run start
 ${CALL_CONTROL_SECTION}${resultShapingSection(schema)}`;
   }
 
-  const authLine =
-    schema.auth?.type === "bearer"
-      ? `Set \`${schema.auth.token_env ?? "UPSTREAM_BEARER_TOKEN"}\` and run:`
-      : "Run:";
-  // Header values of the form \${env:VAR} must be set before the first call; the tenancy start variable is optional.
-  const headerEnvVars = Object.entries(schema.headers ?? {})
-    .map(([name, value]) => [name, /^\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}$/.exec(value)?.[1]] as const)
-    .filter((entry): entry is readonly [string, string] => Boolean(entry[1]));
-  const envLines = [
-    ...headerEnvVars.map(([name, variable]) => `- \`${variable}\` (required): sent as the \`${name}\` header.`),
-    ...(schema.tenancy?.default_env
-      ? [`- \`${schema.tenancy.default_env}\` (optional): starting ${schema.tenancy.noun}, by id or name.`]
-      : []),
-  ];
-  const envSection = envLines.length > 0 ? `\nAlso set:\n\n${envLines.join("\n")}\n` : "";
-
   return `## Running
 
-Requires Node.js 20 or newer.
+Requires Node.js ${MIN_NODE_VERSION} or newer.
 
 Set \`MCPAQL_TARGET_BASE_URL\` if you want this adapter to connect to a different upstream server than the bundled \`${schema.target.base_url}\`.
-
-${authLine}
-${envSection}
+${describeEnvironment(vars)}
 \`\`\`bash
 npm install
 npm run start
@@ -1276,7 +1328,7 @@ function resolveToken(): string {
   }
 
   const configured = schema.auth.token_env;
-  const token = configured ? process.env[configured] : undefined;
+  const token = configured ? readUpstreamEnv(configured) : undefined;
   if (token) {
     return token;
   }
@@ -1288,11 +1340,11 @@ function resolveToken(): string {
 // environment at connect time, so per-tenant identifiers (project or workspace ids)
 // never have to be committed in the generated schema.
 function resolveHeaderValue(name: string, value: string): string {
-  const match = /^\\$\\{env:([A-Za-z_][A-Za-z0-9_]*)\\}$/.exec(value);
+  const match = ${ENV_REFERENCE_PATTERN}.exec(value);
   if (!match) {
     return value;
   }
-  const resolved = process.env[match[1]];
+  const resolved = readUpstreamEnv(match[1]);
   if (!resolved) {
     throw new Error(\`Missing env var '\${match[1]}' for upstream header '\${name}'.\`);
   }
@@ -1407,11 +1459,11 @@ function resolveStdioTarget(): NonNullable<AdapterSchema["target"]["stdio"]> {
 // A configured value of the exact form "\${env:VAR_NAME}" is read from the adapter's
 // environment at spawn time, so secrets never have to be committed in the schema.
 function resolveChildEnvValue(name: string, value: string): string {
-  const match = /^\\$\\{env:([A-Za-z_][A-Za-z0-9_]*)\\}$/.exec(value);
+  const match = ${ENV_REFERENCE_PATTERN}.exec(value);
   if (!match) {
     return value;
   }
-  const resolved = process.env[match[1]];
+  const resolved = readUpstreamEnv(match[1]);
   if (resolved === undefined) {
     throw new Error(\`Missing env var '\${match[1]}' for upstream environment variable '\${name}'.\`);
   }
@@ -1422,7 +1474,7 @@ function buildChildEnvironment(): Record<string, string> {
   const stdio = resolveStdioTarget();
   const env: Record<string, string> = { ...getDefaultEnvironment() };
   for (const name of stdio.env_passthrough ?? []) {
-    const value = process.env[name];
+    const value = readUpstreamEnv(name);
     if (value !== undefined) env[name] = value;
   }
   for (const [name, value] of Object.entries(stdio.env ?? {})) {
@@ -1499,7 +1551,7 @@ async function closeUpstreamTransport(): Promise<void> {
 }
 `;
 
-function buildServerSource(schema: AdapterSchemaDocument): string {
+function buildServerSource(schema: AdapterSchemaDocument, envVars: string[]): string {
   const tenancy = Boolean(schema.tenancy);
   const stdio = schema.target.transport === "stdio";
   if (stdio && !schema.target.stdio?.command) {
@@ -1570,7 +1622,7 @@ type AdapterSchema = {
     };
   };
   auth?: {
-    type: "bearer";
+    type: "bearer" | "none";
     header?: string;
     prefix?: string;
     token_env?: string;
@@ -1597,6 +1649,16 @@ type OperationArguments = Record<string, unknown> & {
 const schema = rawSchema as unknown as AdapterSchema;
 // Provenance is generated by the schema builder; this is a read-side projection of the broader metadata shape.
 const adapterProvenance = provenance as unknown as AdapterProvenance;
+
+// Only the names reviewed at generation time may be read, even if schema.json changes.
+const UPSTREAM_ENV_VARS = new Set<string>(${JSON.stringify(envVars)});
+function readUpstreamEnv(name: string): string | undefined {
+  if (!UPSTREAM_ENV_VARS.has(name)) {
+    throw new Error("Unapproved upstream environment variable. Regenerate the adapter after reviewing schema.json.");
+  }
+  return Object.hasOwn(process.env, name) ? process.env[name] : undefined;
+}
+
 ${tenancy ? TENANCY_RUNTIME : ""}
 ${ENDPOINT_ROUTING}
 const PARAM_MAPPINGS_BY_OPERATION = new Map<string, Record<string, string>>();
@@ -2494,6 +2556,8 @@ test("an operation cannot run through a different endpoint", async (t) => {
 
 export function generateAdapterPackage(options: {
   schema: AdapterSchemaDocument;
+  /** Exact names or prefixes ending in "*". A schema can only further restrict these. */
+  allowedEnvVars?: readonly string[];
   provenance?: Record<string, unknown>;
   generatedAt?: string;
   templates?: TemplateOverridesDocument;
@@ -2505,7 +2569,8 @@ export function generateAdapterPackage(options: {
   if (packageConfig) {
     validatePackageConfig(packageConfig);
   }
-  const provenance = options.provenance ?? { generated_at: options.generatedAt ?? new Date().toISOString() };
+  const { names: envVars, references } = checkedEnvironment(schema, options.allowedEnvVars);
+  const provenance = options.provenance ?? { generated_at: options.generatedAt ?? new Date().toISOString(), env_vars: envVars };
   if (schema.target.transport === "native-applescript" && !schema.target.application) {
     throw new Error("native-applescript adapter schema requires target.application");
   }
@@ -2529,7 +2594,7 @@ export function generateAdapterPackage(options: {
 
   const baseServerSource = schema.target.transport === "native-applescript"
     ? buildNativeAppleScriptServerSource(schema, hasTemplates)
-    : buildServerSource(schema);
+    : buildServerSource(schema, envVars);
   // A bin entry needs a shebang; tsc carries it through to dist/server.js.
   const serverSource = packageConfig ? `#!/usr/bin/env node\n${baseServerSource}` : baseServerSource;
 
@@ -2556,7 +2621,7 @@ export function generateAdapterPackage(options: {
     ...publishFields,
     type: "module",
     engines: {
-      node: ">=20",
+      node: `>=${MIN_NODE_VERSION}`,
     },
     scripts: {
       build: "tsc -p tsconfig.json",
@@ -2597,11 +2662,12 @@ export function generateAdapterPackage(options: {
   }
 
   const installSection = packageConfig && schema.target.transport !== "native-applescript"
-    ? buildInstallSection(schema, packageConfig)
+    ? buildInstallSection(references, packageConfig)
     : "";
 
   return {
     packageName: packageName(schema, packageConfig),
+    envVars,
     files: [
       ...files,
       { path: "package.json", content: jsonContent(packageJson) },
@@ -2610,7 +2676,7 @@ export function generateAdapterPackage(options: {
       { path: "test/endpoint-binding.test.mjs", content: ENDPOINT_BINDING_TEST },
       {
         path: "README.md",
-        content: `# ${prettyToolName(schema.name)}\n\nGenerated MCP-AQL adapter package for ${adapterReadmeSubject(schema.description)}.\n\n## Supported Endpoints\n\n${buildEndpointDescriptions(schema)}\n\n${installSection}${buildRunningSection(schema)}`,
+        content: `# ${prettyToolName(schema.name)}\n\nGenerated MCP-AQL adapter package for ${adapterReadmeSubject(schema.description)}.\n\n## Supported Endpoints\n\n${buildEndpointDescriptions(schema)}\n\n${installSection}${buildRunningSection(schema, references)}`,
       },
     ],
   };

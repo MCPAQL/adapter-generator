@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { parseArgs as parseNodeArgs } from "node:util";
 
 export async function readJsonFile<T>(filePath: string): Promise<T> {
   const content = await readFile(filePath, "utf8");
@@ -16,26 +17,24 @@ export async function writeTextFile(filePath: string, value: string): Promise<vo
   await writeFile(filePath, value, "utf8");
 }
 
-export function parseArgs(argv: string[]): Record<string, string> {
-  const output: Record<string, string> = {};
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index];
-    if (!token.startsWith("--")) {
-      continue;
-    }
-
-    const key = token.slice(2);
-    const value = argv[index + 1];
-
-    if (!value || value.startsWith("--")) {
-      output[key] = "true";
-      continue;
-    }
-
-    output[key] = value;
-    index += 1;
+export function parseArgs(argv: string[]) {
+  // Reject unknown or missing flags so a mistyped allowlist cannot silently disable validation.
+  const { values } = parseNodeArgs({
+    args: argv,
+    options: {
+      input: { type: "string" },
+      out: { type: "string" },
+      overrides: { type: "string" },
+      provenance: { type: "string" },
+      templates: { type: "string" },
+      package: { type: "string" },
+      "allowed-env-vars": { type: "string", multiple: true },
+    },
+  });
+  const lists = values["allowed-env-vars"];
+  if (lists && lists.length > 1) {
+    throw new Error("Supply --allowed-env-vars once with a comma-separated list.");
   }
-
-  return output;
+  const list = lists?.[0];
+  return { ...values, allowedEnvVars: list === "" ? [] : list?.split(",").map((rule) => rule.trim()) };
 }

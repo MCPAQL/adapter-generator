@@ -8,19 +8,20 @@ async function main(): Promise<void> {
 
   if (!input || !outDir) {
     throw new Error(
-      "Usage: mcpaql-generate-adapter --input <adapter-schema.json> --out <package-directory> [--provenance <adapter-provenance.json>] [--templates <templates.json>] [--package <package-config.json>]",
+      "Usage: mcpaql-generate-adapter --input <adapter-schema.json> --out <package-directory> [--provenance <adapter-provenance.json>] [--templates <templates.json>] [--package <package-config.json>] [--allowed-env-vars <names-or-prefixes>]",
     );
   }
 
-  await generateAdapterPackage({
+  const { envVars } = await generateAdapterPackage({
     schemaPath: input,
     provenancePath: args.provenance,
     templatesPath: args.templates,
     packagePath: args.package,
+    allowedEnvVars: args.allowedEnvVars,
     outDir,
   });
 
-  console.log(JSON.stringify({ out_dir: outDir }, null, 2));
+  console.log(JSON.stringify({ out_dir: outDir, env_vars: envVars }, null, 2));
 }
 
 main().catch((error: unknown) => {
