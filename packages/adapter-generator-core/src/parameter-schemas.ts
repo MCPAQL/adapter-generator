@@ -41,6 +41,28 @@ function parameterType(schema: Schema | boolean, fallback: string): string {
 
 class SchemaError extends Error {}
 
+const DRAFTS = new Map([
+  ["draft-04", 4], ["draft-06", 6], ["draft-07", 7], ["draft/2019-09", 2019], ["draft/2020-12", 2020],
+]);
+
+const FIRST_DRAFT = new Map([
+  ["const", 6], ["contains", 6], ["propertyNames", 6],
+  ["if", 7], ["then", 7], ["else", 7],
+  ["dependentRequired", 2019], ["dependentSchemas", 2019], ["minContains", 2019], ["maxContains", 2019],
+  ["unevaluatedProperties", 2019], ["unevaluatedItems", 2019], ["prefixItems", 2020],
+]);
+
+// Undeclared captures may mix legacy syntax with modern $ref semantics. An
+// explicit but unknown dialect gives us no such contract.
+function schemaDraft(uri: unknown): number | undefined {
+  const match = typeof uri === "string" && /^https?:\/\/json-schema\.org\/(.+)\/schema#?$/.exec(uri);
+  return match ? DRAFTS.get(match[1]) : undefined;
+}
+
+function isLegacyReference(value: unknown, draft: number | undefined): boolean {
+  return draft !== undefined && draft < 2019 && isObject(value) && Object.hasOwn(value, "$ref");
+}
+
 function isUniqueStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((name) => typeof name === "string")
     && new Set(value).size === value.length;
@@ -73,17 +95,31 @@ function resolveReference(root: Schema, ref: unknown): unknown {
 
 // Copy schema keywords, not the whole captured tool. Bound total work as well as
 // depth since repeated references can expand exponentially even without cycles.
-function schemaProjector(root: Schema) {
+function schemaProjector(root: Schema, draft: number | undefined) {
   let nodes = 0;
   function project(value: unknown, depth = 0): Schema | boolean {
     if (depth > MAX_DEPTH || ++nodes > MAX_NODES) throw new SchemaError("schema depth or size limit exceeded");
-    if (typeof value === "boolean") return value;
+    if (typeof value === "boolean") {
+      if (draft === 4) throw new SchemaError("invalid Draft-04 boolean schema");
+      return value;
+    }
     if (!isObject(value)) throw new SchemaError("invalid schema");
     const child = (entry: unknown) => project(entry, depth + 1);
+    // In Draft-04 through Draft-07 the entire object is a reference. Do not
+    // even traverse ignored siblings, including annotations and other refs.
+    if (isLegacyReference(value, draft)) return child(resolveReference(root, value.$ref));
+    if (value.$schema !== undefined && schemaDraft(value.$schema) !== (draft ?? 2020)) {
+      throw new SchemaError("unsupported nested $schema dialect");
+    }
     const result: Schema = {};
     let dependentRequired: Map<string, string[]> | undefined;
     let dependentSchemas: Map<string, Schema | boolean> | undefined;
     for (const [key, entry] of Object.entries(value)) {
+      // Avoid turning a keyword outside the declared vocabulary into a new
+      // assertion when the fragment is interpreted as Draft 2020-12.
+      if (draft !== undefined && (draft < (FIRST_DRAFT.get(key) ?? 0) || (key === "dependencies" && draft >= 2019))) {
+        throw new SchemaError(`unsupported '${key}' for declared $schema`);
+      }
       switch (key) {
         case "properties": case "patternProperties":
           if (!isObject(entry)) throw new SchemaError("invalid property map");
@@ -108,7 +144,9 @@ function schemaProjector(root: Schema) {
           break;
         case "items":
           if (Array.isArray(entry)) {
-            if (!entry.length || Object.hasOwn(value, "prefixItems")) throw new SchemaError("invalid tuple items");
+            if (draft === 2020 || !entry.length || Object.hasOwn(value, "prefixItems")) {
+              throw new SchemaError("invalid tuple items");
+            }
             result.prefixItems = entry.map(child);
           } else {
             result.items = child(entry);
@@ -116,9 +154,13 @@ function schemaProjector(root: Schema) {
           break;
         case "additionalItems":
           // Draft-07 only applies additionalItems after a tuple.
-          if (Array.isArray(value.items)) result.items = child(entry);
+          if (Array.isArray(value.items)) result.items = typeof entry === "boolean" ? entry : child(entry);
           break;
-        case "additionalProperties": case "contains": case "propertyNames":
+        case "additionalProperties":
+          // Draft-04 allows booleans for these two keywords only.
+          result[key] = typeof entry === "boolean" ? entry : child(entry);
+          break;
+        case "contains": case "propertyNames":
         case "not": case "if": case "then": case "else": case "unevaluatedProperties": case "unevaluatedItems":
           result[key] = child(entry);
           break;
@@ -128,12 +170,14 @@ function schemaProjector(root: Schema) {
           break;
         case "exclusiveMinimum": case "exclusiveMaximum": {
           // Draft-04 uses a boolean modifier on the corresponding inclusive bound.
-          if (typeof entry === "number") {
+          if (typeof entry === "number" && draft !== 4) {
             result[key] = entry;
             break;
           }
           const bound = value[key === "exclusiveMinimum" ? "minimum" : "maximum"];
-          if (typeof entry !== "boolean" || typeof bound !== "number") throw new SchemaError(`invalid ${key}`);
+          if ((draft !== undefined && draft !== 4) || typeof entry !== "boolean" || typeof bound !== "number") {
+            throw new SchemaError(`invalid ${key}`);
+          }
           if (entry) result[key] = bound;
           break;
         }
@@ -234,13 +278,17 @@ export function buildOperationParams(
   inputSchema: Schema | undefined,
   warnings: SchemaBuildOutput["warnings"],
 ): { params: AdapterSchemaOperation["params"]; paramsSchema?: ParamsSchema } {
-  const project = schemaProjector(inputSchema ?? {});
+  const draft = schemaDraft(inputSchema?.$schema);
+  const project = schemaProjector(inputSchema ?? {}, draft);
   const params: Array<[string, AdapterParam]> = [];
   const properties: Array<[string, Schema | boolean]> = [];
   const required: string[] = [];
   const closed = inputSchema?.additionalProperties === false;
   let includeSchema = closed;
   let omission: { field: string; reason: string } | undefined;
+  if (inputSchema?.$schema !== undefined && draft === undefined) {
+    omission = { field: "inputSchema.$schema", reason: "unsupported $schema dialect" };
+  }
   for (const param of operation.params) {
     const source = parameterSource(inputSchema?.properties, param);
     let schema: Schema | boolean = {};
@@ -254,29 +302,32 @@ export function buildOperationParams(
       }
     }
     const fallback = typeof param.type === "string" ? param.type : "object";
-    const type = parameterType(omission && source !== undefined ? source : schema, fallback);
+    const legacyRef = isLegacyReference(source, draft);
+    const type = parameterType(omission && source !== undefined && !legacyRef ? source : schema, fallback);
     const flat: AdapterParam = { type };
     if (param.required) {
       flat.required = true;
       required.push(param.name);
     }
-    // Boolean schemas are complete. Only object schemas can inherit flat keywords.
-    if (typeof schema === "boolean") {
+    // Normalization may have copied ignored $ref siblings into the flat
+    // parameter. Use only the target's fields, without inferring extra constraints.
+    const fields = legacyRef ? (typeof schema === "boolean" ? {} : schema) : param;
+    if (typeof schema === "boolean" || legacyRef) {
       includeSchema = true;
     } else {
       includeSchema ||= hasDetails(schema);
       if (!schema.type && !schema.anyOf && !schema.oneOf && !schema.allOf && JSON_TYPES.has(type)) schema.type = type;
     }
     for (const key of FLAT_FIELDS) {
-      const value = param[key];
+      const value = fields[key];
       if (value === undefined) continue;
       Object.assign(flat, { [key]: value });
       if (typeof schema !== "boolean") schema[key] = value;
     }
     // The adapter spec only permits string enums. The raw schema can also contain null.
-    if (param.enum?.length) {
-      if (typeof schema !== "boolean") schema.enum ??= param.enum;
-      const strings = param.enum.filter((value) => typeof value === "string");
+    if (Array.isArray(fields.enum) && fields.enum.length) {
+      if (typeof schema !== "boolean") schema.enum ??= fields.enum;
+      const strings = fields.enum.filter((value) => typeof value === "string");
       if (strings.length) flat.enum = strings;
     }
     params.push([param.name, flat]);

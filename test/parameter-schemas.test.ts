@@ -7,6 +7,8 @@ import test, { type TestContext } from "node:test";
 import { buildSchemaFromDiscoveryBundle, type DiscoveryBundle, type SchemaBuildOutput } from "@mcpaql/adapter-generator-core";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { Ajv } from "ajv";
+import { Ajv2019 } from "ajv/dist/2019.js";
 import { Ajv2020 } from "ajv/dist/2020.js";
 
 import { generateAdapterPackage } from "../src/generator.js";
@@ -233,21 +235,133 @@ test("local item references resolve within the tool and leave no dangling pointe
   assert.equal(validate({ matrix: [[-1]] }), false);
 });
 
-function checkRefSiblings(target: object, siblings: object, cases: [unknown, boolean][]) {
+test("Draft-04/06/07 references ignore all siblings, including annotations and nested references", () => {
+  const names = {
+    type: "array", title: "Names", description: "Target", items: { $ref: "#/definitions/name", minLength: 4 },
+  };
+  const definitions = { names, name: { type: "string" } };
+  const properties = { value: { $ref: "#/definitions/names", minItems: 2, title: "Ignored", description: "Ignored" } };
+  // Ajv 8 applies sibling constraints even in its Draft-07 class unless explicitly configured.
+  const upstream = new Ajv({ ignoreKeywordsWithRef: true, strictTypes: false, logger: false }).compile({
+    $schema: "http://json-schema.org/draft-07/schema#", type: "object", properties, definitions,
+  });
+  for (const draft of ["04", "06", "07"]) {
+    for (const $schema of [`http://json-schema.org/draft-${draft}/schema#`, `https://json-schema.org/draft-${draft}/schema`]) {
+      const { metadata, warnings } = buildWith(properties, {}, ["value"], { $schema, definitions });
+      assert.deepEqual(warnings, [], $schema);
+      const fragment = metadata.operations[0].params_schema!;
+      assert.deepEqual(fragment.properties.value, { ...names, items: definitions.name });
+      const projected = ajv.compile(fragment);
+      for (const value of [[], ["a"], ["a", "b"], [1], null]) {
+        assert.equal(projected({ value }), upstream({ value }), $schema);
+      }
+      assert.equal(projected({ value: [] }), true);
+    }
+  }
+});
+
+test("normalized flat fields cannot restore ignored Draft-07 reference siblings", () => {
+  const input = structuredClone(bundle);
+  const param = input.normalized_bundle.operations[1].params[1];
+  const siblings = { description: "Ignored", pattern: "^x", default: "x", enum: ["x"] };
+  Object.assign(param, siblings);
+  input.raw_capture!.tools[1] = {
+    name: "searchKnowledgeBase",
+    inputSchema: {
+      $schema: "https://json-schema.org/draft-07/schema#",
+      properties: { query: { $ref: "#/definitions/query", ...siblings, allOf: [{ $ref: "#/missing" }] } },
+      definitions: { query: { description: "Target" } },
+    },
+  };
+  const { schema, metadata, warnings } = buildSchemaFromDiscoveryBundle({ bundle: input });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(metadata.operations[1].params_schema?.properties.query, { description: "Target" });
+  assert.deepEqual(schema.operations.read[0].params?.query, { type: "string", required: true, description: "Target" });
+});
+
+test("Draft-04 references preserve boolean bounds and tuple limits from the target only", () => {
+  const definitions = {
+    row: {
+      type: "array", items: [{ type: "number", minimum: 0, exclusiveMinimum: true, maximum: 2, exclusiveMaximum: false }],
+      additionalItems: false,
+    },
+  };
+  const { metadata, warnings } = buildWith({ value: { $ref: "#/definitions/row", minItems: 2 } }, {}, ["value"], {
+    $schema: "http://json-schema.org/draft-04/schema#", definitions,
+  });
+  assert.deepEqual(warnings, []);
+  const validate = new Ajv2020({ strictTuples: false }).compile(metadata.operations[0].params_schema!);
+  assert.equal(validate({ value: [] }), true);
+  assert.equal(validate({ value: [0] }), false);
+  assert.equal(validate({ value: [2] }), true);
+  assert.equal(validate({ value: [3] }), false);
+  assert.equal(validate({ value: [1, 2] }), false);
+});
+
+test("incompatible dialect keywords in active targets fail closed", () => {
+  for (const [draft, target] of [
+    ["draft-04", { exclusiveMaximum: 2 }],
+    ["draft-04", { contains: { type: "number" } }],
+    ["draft-04", { items: true }],
+    ["draft-06", { minimum: 0, exclusiveMinimum: true }],
+    ["draft-06", { if: true, then: false }],
+    ["draft-07", { unevaluatedProperties: false }],
+    ["draft-07", { dependentRequired: { name: ["id"] } }],
+    ["draft/2019-09", { prefixItems: [false] }],
+    ["draft/2020-12", { dependencies: { name: ["id"] } }],
+    ["draft/2020-12", { items: [false] }],
+    ["draft/2020-12", { $schema: "https://example.org/custom", type: "array" }],
+  ] as const) {
+    const output = buildWith({ value: { $ref: "#/definitions/target" } }, {}, [], {
+      $schema: `http://json-schema.org/${draft}/schema#`, definitions: { target },
+    });
+    assert.equal(output.metadata.operations[0].params_schema, undefined, draft);
+    assert.equal(output.warnings[0].code, "PARAMS_SCHEMA_OMITTED", draft);
+  }
+});
+
+test("unknown dialects omit the fragment instead of guessing how to handle $ref siblings", () => {
+  for (const $schema of ["https://example.org/draft-07/schema#", "https://json-schema.org/draft-07/schema#extra", null]) {
+    const output = buildWith({ value: { $ref: "#/$defs/list", minItems: 2 } }, { list: { type: "array" } }, [], { $schema });
+    assert.equal(output.metadata.operations[0].params_schema, undefined);
+    assert.equal(output.warnings.length, 1);
+    assert.equal(output.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+    assert.equal(output.warnings[0].field, "inputSchema.$schema");
+  }
+});
+
+function checkRefSiblings(target: object, siblings: object, cases: [unknown, boolean][], $schema?: string) {
   const $defs = { target };
   const properties = { value: { $ref: "#/$defs/target", ...siblings } };
-  const { metadata, warnings } = buildWith(properties, $defs);
+  const root = $schema ? { $schema } : {};
+  const { metadata, warnings } = buildWith(properties, $defs, ["value"], root);
   assert.deepEqual(warnings, []);
   const fragment = metadata.operations[0].params_schema;
   assert.ok(fragment);
   const validator = new Ajv2020({ strictTypes: false, strictTuples: false });
-  const upstream = validator.compile({ type: "object", properties, $defs });
+  const source = $schema === "https://json-schema.org/draft/2019-09/schema"
+    ? new Ajv2019({ strictTypes: false, strictTuples: false }) : validator;
+  const upstream = source.compile({ ...root, type: "object", properties, $defs });
   const projected = validator.compile(fragment);
   for (const [value, expected] of cases) {
     assert.equal(upstream({ value }), expected, `upstream ${JSON.stringify(value)}`);
     assert.equal(projected({ value }), expected, `projected ${JSON.stringify(value)}`);
   }
 }
+
+test("modern and implicit dialects enforce $ref siblings and share evaluated items and properties", () => {
+  const draft2019 = "https://json-schema.org/draft/2019-09/schema";
+  for (const $schema of [draft2019, "https://json-schema.org/draft/2020-12/schema", undefined]) {
+    const tuple = [{ type: "string" }, { type: "integer" }];
+    const row = $schema === draft2019 ? { items: tuple } : { prefixItems: tuple };
+    checkRefSiblings({ type: "array", ...row }, { minItems: 2, unevaluatedItems: false }, [
+      [[], false], [["a", 1], true], [["a", 1, 2], false], [["a", "b"], false],
+    ], $schema);
+    checkRefSiblings({ type: "object", properties: { name: { type: "string" } } }, { unevaluatedProperties: false }, [
+      [{ name: "a" }, true], [{ name: "a", extra: 1 }, false],
+    ], $schema);
+  }
+});
 
 test("unevaluatedProperties sees properties evaluated by both $ref and its siblings", () => {
   const named = { type: "object", properties: { name: { type: "string" } } };
