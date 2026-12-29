@@ -896,7 +896,7 @@ function interpolateTemplate(operationName: string, entry: TemplateEntry, params
   for (const name of Object.keys(entry.params ?? {})) {
     const value = params[name];
     if (value === undefined) continue;
-    result = result.replaceAll("{{" + name + "}}", sanitizeForJxa(value));
+    result = result.replaceAll("{{" + name + "}}", () => sanitizeForJxa(value));
   }
   const unresolved = [...new Set(Array.from(result.matchAll(/\\{\\{(\\w+)\\}\\}/g), (m) => m[1]))];
   if (unresolved.length > 0) {
