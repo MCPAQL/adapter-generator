@@ -246,6 +246,104 @@ test("local references decode URI fragments before JSON Pointer escapes", () => 
   assert.equal(malformed.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
 });
 
+test("draft-2019-09 recursive array items omit the whole fragment and keep flat parameters", () => {
+  const { schema, metadata, warnings } = buildWith({
+    label: { type: "string" },
+    children: { type: "array", items: { $recursiveRef: "#" } },
+  }, {}, ["label"], { $schema: "https://json-schema.org/draft/2019-09/schema", $recursiveAnchor: true });
+  assert.equal(metadata.operations[0].params_schema, undefined);
+  assert.deepEqual(schema.operations.read[0].params, {
+    label: { type: "string", required: true }, children: { type: "array" },
+  });
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+  assert.equal(warnings[0].tool, "searchKnowledgeBase");
+  assert.equal(warnings[0].field, "children");
+  assert.match(warnings[0].message, /\$recursiveRef/);
+});
+
+test("unsupported keywords in referenced subschemas cannot silently disappear", () => {
+  const unsupported = {
+    $dynamicRef: "#node", $recursiveRef: "#", $id: "child.json", id: "child.json",
+    $anchor: "node", $dynamicAnchor: "node", $recursiveAnchor: true, $vocabulary: { "urn:custom": true },
+    contentSchema: { type: "number" }, disallow: "null", divisibleBy: 2, extends: { type: "string" },
+    requires: "other", required: true, exclusiveMinimum: true, exclusiveMaximum: false,
+    nullable: true, discriminator: { propertyName: "kind" }, customAssertion: true,
+  };
+  for (const [key, value] of Object.entries(unsupported)) {
+    const { metadata, warnings } = buildWith({
+      data: { type: "object", properties: { child: { $ref: "#/$defs/node" } } },
+    }, { node: { [key]: value } });
+    assert.equal(metadata.operations[0].params_schema, undefined, key);
+    assert.equal(warnings.length, 1, key);
+    assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED", key);
+    assert.equal(warnings[0].field, "data", key);
+    assert.ok(warnings[0].message.includes(key), key);
+  }
+});
+
+test("local pointers cannot skip over a change of schema base URI", () => {
+  for (const key of ["$id", "id"]) {
+    const { metadata, warnings } = buildWith({
+      values: { type: "array", items: { $ref: "#/$defs/resource/properties/value" } },
+    }, {
+      resource: {
+        [key]: "child.json", $defs: { item: { type: "integer" } },
+        properties: { value: { $ref: "#/$defs/item" } },
+      },
+      item: true,
+    });
+    assert.equal(metadata.operations[0].params_schema, undefined, key);
+    assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+  }
+});
+
+test("annotations, unused definitions and property names are not validation keywords", () => {
+  const unused = { $recursiveRef: "#" };
+  const { metadata, warnings } = buildWith({
+    data: {
+      type: "object", $schema: "https://json-schema.org/draft/2020-12/schema", $comment: "metadata",
+      $defs: { unused }, definitions: { unused }, deprecated: true, readOnly: true, writeOnly: false,
+      examples: [unused], "x-custom": unused, contentEncoding: "base64", contentMediaType: "application/json",
+      example: { id: 1 }, xml: { name: "data" }, externalDocs: { url: "https://example.org" },
+      properties: { id: { $ref: "#/$defs/id" }, $recursiveRef: { type: "boolean" } }, required: ["id"],
+    },
+  }, { id: { type: "integer" } });
+  assert.deepEqual(warnings, []);
+  const validate = ajv.compile(metadata.operations[0].params_schema!);
+  assert.equal(validate({ data: { id: 1, $recursiveRef: true } }), true);
+  assert.equal(validate({ data: { id: "1" } }), false);
+});
+
+test("draft-04 boolean exclusive bounds translate to numeric bounds without changing the endpoints", () => {
+  for (const exclusive of [true, false]) {
+    const { metadata, warnings } = buildWith({
+      values: { type: "array", items: {
+        type: "number", exclusiveMinimum: exclusive, minimum: 0, maximum: 2, exclusiveMaximum: exclusive,
+      } },
+    });
+    assert.deepEqual(warnings, []);
+    const validate = ajv.compile(metadata.operations[0].params_schema!);
+    assert.equal(validate({ values: [0] }), !exclusive);
+    assert.equal(validate({ values: [2] }), !exclusive);
+    assert.equal(validate({ values: [1] }), true);
+    assert.equal(validate({ values: [-1] }), false);
+    assert.equal(validate({ values: [3] }), false);
+  }
+});
+
+test("constraints outside flat parameters trigger a fragment on their own", () => {
+  const { metadata } = buildWith({ ids: { type: "array", contains: { type: "integer", exclusiveMinimum: 0 } } });
+  const ids = ajv.compile(metadata.operations[0].params_schema!);
+  assert.equal(ids({ ids: [0] }), false);
+  assert.equal(ids({ ids: [0, 1] }), true);
+
+  const codes = buildWith({ code: { type: "integer", enum: [1, 2] } });
+  const code = ajv.compile(codes.metadata.operations[0].params_schema!);
+  assert.equal(code({ code: 1 }), true);
+  assert.equal(code({ code: 3 }), false);
+});
+
 test("draft-07 property dependencies require the named properties only when triggered", () => {
   const { metadata } = buildWith({
     payment: { type: "object", dependencies: { credit_card: ["billing_address"] } },
@@ -366,6 +464,19 @@ test("a normalized-only bundle keeps its existing scalar parameters", () => {
   const { schema, metadata } = buildSchemaFromDiscoveryBundle({ bundle: { ...bundle, raw_capture: undefined } });
   assert.equal(schema.operations.read[0].params?.query.pattern, "^\\S");
   assert.equal(metadata.operations[1].params_schema, undefined);
+});
+
+test("an inline recursive reference cannot hide behind the absence of a raw capture", () => {
+  const inline = structuredClone(bundle);
+  delete inline.raw_capture;
+  const [assets, query] = inline.normalized_bundle.operations[1].params;
+  Object.assign(assets, { type: "array", items: { type: "string" } });
+  Object.assign(query, { $recursiveRef: "#" });
+  const { metadata, warnings } = buildSchemaFromDiscoveryBundle({ bundle: inline });
+  assert.equal(metadata.operations[1].params_schema, undefined);
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+  assert.equal(warnings[0].field, "query");
 });
 
 test("inline nullable arrays remain valid when no raw tool is available", () => {

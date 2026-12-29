@@ -5,6 +5,8 @@ type ParamsSchema = SchemaBuildOutput["metadata"]["operations"][number]["params_
 type AdapterParam = NonNullable<AdapterSchemaOperation["params"]>[string];
 
 const JSON_TYPES = new Set(["object", "array", "string", "integer", "number", "boolean", "null"]);
+const FLAT_FIELDS = ["description", "default", "minimum", "maximum", "pattern", "format"] as const;
+const FLAT_KEYWORDS = new Set<string>(["type", "enum", ...FLAT_FIELDS]);
 const MAX_DEPTH = 32;
 const MAX_NODES = 4096;
 
@@ -51,6 +53,11 @@ function resolveReference(root: Schema, ref: unknown): unknown {
   if (typeof ref !== "string" || !ref.startsWith("#/")) throw new SchemaError("non-local or unsupported reference");
   let target: unknown = root;
   for (const part of ref.slice(2).split("/")) {
+    // A pointer can jump straight to a subschema inside an embedded resource,
+    // bypassing projection of the parent that changed the base URI.
+    if (target !== root && isObject(target) && (typeof target.$id === "string" || typeof target.id === "string")) {
+      throw new SchemaError("reference crosses a nested schema identifier");
+    }
     let key: string;
     try {
       key = decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~");
@@ -119,15 +126,39 @@ function schemaProjector(root: Schema) {
           if (!Array.isArray(entry)) throw new SchemaError("invalid schema array");
           result[key] = entry.map(child);
           break;
+        case "exclusiveMinimum": case "exclusiveMaximum": {
+          // Draft-04 uses a boolean modifier on the corresponding inclusive bound.
+          if (typeof entry === "number") {
+            result[key] = entry;
+            break;
+          }
+          const bound = value[key === "exclusiveMinimum" ? "minimum" : "maximum"];
+          if (typeof entry !== "boolean" || typeof bound !== "number") throw new SchemaError(`invalid ${key}`);
+          if (entry) result[key] = bound;
+          break;
+        }
+        case "required":
+          if (!isUniqueStringArray(entry)) throw new SchemaError("invalid required properties");
+          result.required = entry;
+          break;
         case "type": case "title": case "description": case "default": case "enum": case "const":
-        case "minimum": case "maximum": case "exclusiveMinimum": case "exclusiveMaximum": case "multipleOf":
+        case "minimum": case "maximum": case "multipleOf":
         case "minLength": case "maxLength": case "pattern": case "format":
         case "minItems": case "maxItems": case "uniqueItems": case "minContains": case "maxContains":
-        case "required": case "minProperties": case "maxProperties":
+        case "minProperties": case "maxProperties":
           result[key] = entry;
           break;
-        case "$dynamicRef":
-          throw new SchemaError("unsupported dynamic reference");
+        case "$ref": // Resolved below, together with sibling constraints.
+        case "$defs": case "definitions": // Only project definitions reached by a reference.
+        case "$schema": case "$comment": case "examples": case "deprecated": case "readOnly": case "writeOnly":
+        case "contentEncoding": case "contentMediaType": case "example": case "externalDocs": case "xml":
+          break;
+        case "$dynamicRef": case "$recursiveRef":
+          throw new SchemaError(`unsupported reference '${key}'`);
+        default:
+          // Only discard known annotations and vendor extensions. Other keywords
+          // may change reference scope or impose constraints we cannot reproduce.
+          if (!key.startsWith("x-")) throw new SchemaError(`unsupported schema keyword '${key}'`);
       }
     }
     if (dependentRequired) result.dependentRequired = Object.fromEntries(dependentRequired);
@@ -147,10 +178,11 @@ function schemaProjector(root: Schema) {
 }
 
 function hasDetails(schema: Schema): boolean {
-  return Array.isArray(schema.type) || [
-    "items", "prefixItems", "properties", "additionalProperties", "dependencies",
-    "dependentRequired", "dependentSchemas", "anyOf", "oneOf", "allOf",
-  ].some((key) => schema[key] !== undefined);
+  // Any constraint beyond the flat adapter fields needs projection, including
+  // standalone applicators such as contains and unsupported inline keywords.
+  return Array.isArray(schema.type)
+    || (Array.isArray(schema.enum) && schema.enum.some((value) => typeof value !== "string"))
+    || Object.keys(schema).some((key) => !FLAT_KEYWORDS.has(key));
 }
 
 function parameterSource(raw: unknown, param: DiscoveryParam): Schema | boolean | undefined {
@@ -158,9 +190,9 @@ function parameterSource(raw: unknown, param: DiscoveryParam): Schema | boolean 
     const schema = raw[param.original_name];
     if (isObject(schema) || typeof schema === "boolean") return schema;
   }
-  // For inline schemas the normalized required flag describes the containing
-  // object. Only an array of nested property names belongs on the value schema.
-  const { required, ...inline } = param;
+  // Strip discovery metadata and the containing object's required flag before
+  // interpreting the remaining inline fields as schema keywords.
+  const { name, original_name, source_path, required, ...inline } = param;
   return hasDetails(inline) ? inline : undefined;
 }
 
@@ -230,7 +262,7 @@ export function buildOperationParams(
       includeSchema ||= hasDetails(schema);
       if (!schema.type && !schema.anyOf && !schema.oneOf && !schema.allOf && JSON_TYPES.has(type)) schema.type = type;
     }
-    for (const key of ["description", "default", "minimum", "maximum", "pattern", "format"] as const) {
+    for (const key of FLAT_FIELDS) {
       const value = param[key];
       if (value === undefined) continue;
       Object.assign(flat, { [key]: value });

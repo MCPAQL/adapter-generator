@@ -44,7 +44,9 @@ The adapter schema only allows flat parameter definitions. Pass `--provenance <b
 
 Named introspection preserves `additionalProperties: false` on the parameter object and includes any enabled adapter controls, such as the tenant selector. If a root constraint such as `dependencies`, `oneOf` or a schema-valued `additionalProperties` cannot be preserved under the adapter's parameter names, the builder omits the whole fragment and reports `PARAMS_SCHEMA_OMITTED`.
 
-The builder resolves local JSON Pointers within each tool. External, unresolved or cyclic references, nesting beyond 32 levels, and more than 4,096 schema nodes in one operation also trigger omission. The generated adapter continues forwarding calls to the upstream for validation.
+The builder resolves local JSON Pointers within each tool. It omits the fragment for external, unresolved, cyclic, dynamic or recursive references, nested identifiers or anchors, and unsupported schema keywords. Known annotations and `x-*` extensions are safe to include. The builder only checks definitions reached by a reference.
+
+Nesting beyond 32 levels and more than 4,096 schema nodes in one operation also trigger omission. The generated adapter continues forwarding calls to the upstream for validation.
 
 ## Reviewing upstream environment access
 
