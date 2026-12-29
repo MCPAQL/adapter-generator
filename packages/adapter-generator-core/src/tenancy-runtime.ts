@@ -168,7 +168,7 @@ async function findTenant(value: string): Promise<Tenant> {
 
 async function getActiveTenant(): Promise<TenantRef> {
   if (activeTenant) return activeTenant;
-  const fromEnv = TENANCY.default_env ? process.env[TENANCY.default_env]?.trim() : undefined;
+  const fromEnv = TENANCY.default_env ? readUpstreamEnv(TENANCY.default_env)?.trim() : undefined;
   if (fromEnv) {
     const tenant = await findTenant(fromEnv);
     activeTenant = { id: tenant.id, name: tenant.name, source: "env" };

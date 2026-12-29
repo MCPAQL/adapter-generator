@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -8,6 +10,7 @@ import { fileURLToPath } from "node:url";
 
 import { buildSchemaFromBundle, persistSchemaBuild } from "../src/schema-builder.js";
 import { generateAdapterPackage } from "../src/generator.js";
+import { parseArgs } from "../src/shared.js";
 
 const require = createRequire(import.meta.url);
 const AjvCtor = require("ajv/dist/2020").default as new (options?: Record<string, unknown>) => {
@@ -110,6 +113,69 @@ test("schema builder omits headers field when discovery bundle has none", async 
   // (keeps generated schemas minimal and the absence semantically meaningful).
   const output = await buildSchemaFromBundle({ bundlePath, overridesPath });
   assert.equal(output.schema.headers, undefined);
+});
+
+test("missing, misspelled and repeated CLI allowlist flags cannot silently disable restrictions", () => {
+  assert.throws(() => parseArgs(["--allowed-env-vars"]), /allowed-env-vars/);
+  assert.throws(() => parseArgs(["--allowed-env-var", "FIXTURE_TEAM"]), /allowed-env-var/);
+  assert.throws(() => parseArgs(["--allowed-env-vars", "", "--allowed-env-vars", "FIXTURE_*"]), /once/);
+});
+
+test("both CLIs report only upstream variable names and enforce policy before writing outputs", async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), "mcpaql-env-report-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const input = path.join(root, "bundle.json");
+  const schemaPath = path.join(root, "adapter-schema.json");
+  const out = path.join(root, "adapter");
+  const denied = path.join(root, "denied");
+  await writeFile(input, JSON.stringify({
+    schema_version: "1.0.0-draft",
+    source: {
+      name: "env-fixture", server_url: "https://example.invalid/mcp",
+      auth: { type: "bearer", token_env: "FIXTURE_TOKEN" },
+      capture_config_redacted: {
+        headers: { "X-Team": "${env:FIXTURE_TEAM}", "X-Scope": "${env:FIXTURE_SCOPE}", "X-Static": "private-literal" },
+      },
+    },
+    normalized_bundle: { operations: [], warnings: [] },
+  }));
+  const cli = (name: string, file: string, dir: string, ...args: string[]) => {
+    const result = spawnSync(process.execPath, [
+      "--import", "tsx", path.join(__dirname, "../src", `${name}-cli.ts`), "--input", file, "--out", dir, ...args,
+    ], {
+      encoding: "utf8",
+      env: { ...process.env, FIXTURE_TOKEN: "private-token", FIXTURE_TEAM: "private-team", FIXTURE_SCOPE: "private-scope" },
+    });
+    assert.doesNotMatch(result.stdout + result.stderr, /private-(literal|token|team|scope)/);
+    return result;
+  };
+  const names = ["FIXTURE_SCOPE", "FIXTURE_TEAM", "FIXTURE_TOKEN"];
+  const built = cli("schema", input, root, "--allowed-env-vars", "FIXTURE_*");
+  assert.equal(built.status, 0, built.stderr);
+  assert.deepEqual(JSON.parse(built.stdout).env_vars, names);
+  for (const filename of ["schema-build-report.json", "adapter-provenance.json"]) {
+    const content = await readFile(path.join(root, filename), "utf8");
+    assert.deepEqual(JSON.parse(content).env_vars, names);
+    assert.doesNotMatch(content, /private-(literal|token|team|scope)/);
+  }
+  const generated = cli("generate", schemaPath, out, `--allowed-env-vars=${names.join(",")}`);
+  assert.equal(generated.status, 0, generated.stderr);
+  assert.deepEqual(JSON.parse(generated.stdout).env_vars, names);
+  assert.doesNotMatch(await readFile(path.join(out, "src/schema.json"), "utf8"), /private-(token|team|scope)/);
+
+  const rejected = cli("schema", input, denied, "--allowed-env-vars", "");
+  assert.equal(rejected.status, 1);
+  assert.match(rejected.stderr, /FIXTURE_SCOPE.*not allowed/);
+  const restricted = cli("generate", schemaPath, denied, "--allowed-env-vars", "FIXTURE_TOKEN");
+  assert.equal(restricted.status, 1);
+  assert.match(restricted.stderr, /FIXTURE_SCOPE.*not allowed/);
+  const schema = JSON.parse(await readFile(schemaPath, "utf8"));
+  schema.headers["X-Extra"] = "${env:AWS_SECRET_ACCESS_KEY}";
+  await writeFile(schemaPath, JSON.stringify(schema));
+  const unsafe = cli("generate", schemaPath, denied, "--provenance", path.join(root, "adapter-provenance.json"));
+  assert.equal(unsafe.status, 1);
+  assert.match(unsafe.stderr, /AWS_SECRET_ACCESS_KEY.*exact entry/);
+  assert.equal(existsSync(denied), false);
 });
 
 test("schema builder drops non-string header values silently", async () => {
@@ -341,13 +407,13 @@ test("generator writes runnable adapter package inputs", async () => {
   assert.equal(generatedSchema.name, "github-mcp");
   assert.match(serverSource, /operation === "introspect"/);
   assert.match(serverSource, /mcp_aql_read/);
-  assert.match(serverSource, /const token = configured \? process\.env\[configured\] : undefined;/);
+  assert.match(serverSource, /const token = configured \? readUpstreamEnv\(configured\) : undefined;/);
   assert.match(serverSource, /function resolveBaseUrl/);
   assert.match(serverSource, /process\.env\.MCPAQL_TARGET_BASE_URL\?\.trim\(\)/);
   assert.match(serverSource, /const schema = rawSchema as unknown as AdapterSchema;/);
   assert.match(serverSource, /function mapParamsToUpstream/);
   assert.match(serverSource, /arguments: upstreamParams/);
-  assert.equal(packageJson.engines?.node, ">=20");
+  assert.equal(packageJson.engines?.node, ">=20.10.0");
   assert.match(readme, /Generated MCP-AQL adapter package/);
   assert.match(readme, /MCPAQL_TARGET_BASE_URL/);
 });

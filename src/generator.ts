@@ -14,8 +14,9 @@ export async function generateAdapterPackage(options: {
   provenancePath?: string;
   templatesPath?: string;
   packagePath?: string;
+  allowedEnvVars?: readonly string[];
   outDir: string;
-}): Promise<void> {
+}): Promise<{ envVars: string[] }> {
   const schema = await readJsonFile<AdapterSchemaDocument>(options.schemaPath);
   const provenance = options.provenancePath
     ? await readJsonFile<Record<string, unknown>>(options.provenancePath)
@@ -26,10 +27,13 @@ export async function generateAdapterPackage(options: {
   const packageConfig = options.packagePath
     ? await readJsonFile<AdapterPackageConfig>(options.packagePath)
     : undefined;
-  // Preserve supplied provenance verbatim; core only creates generated_at when it is absent.
-  const adapterPackage = generateAdapterPackageContents({ schema, provenance, templates, packageConfig });
+  // Preserve supplied provenance verbatim. Always check the current schema before writing files.
+  const adapterPackage = generateAdapterPackageContents({
+    schema, provenance, templates, packageConfig, allowedEnvVars: options.allowedEnvVars,
+  });
 
   for (const file of adapterPackage.files) {
     await writeTextFile(path.join(options.outDir, file.path), file.content);
   }
+  return { envVars: adapterPackage.envVars };
 }

@@ -44,6 +44,7 @@ export interface DiscoveryBundle {
     auth: {
       type: "bearer" | "none";
       token_env?: string;
+      allowed_env_vars?: string[];
     };
     /**
      * The redacted capture config used by mcpaql-interrogate. Contains transport,
@@ -236,11 +237,12 @@ export interface AdapterSchemaDocument {
     stdio?: AdapterStdioTarget;
   };
   auth?: {
-    type: "bearer";
-    header: string;
-    prefix: string;
-    token_env?: string;
-  };
+    /** Restrict upstream environment reads to exact names or prefixes ending in "*". */
+    allowed_env_vars?: string[];
+  } & (
+    | { type: "bearer"; header: string; prefix: string; token_env?: string }
+    | { type: "none"; header?: never; prefix?: never; token_env?: never }
+  );
   /**
    * Extra HTTP headers captured at discovery time (e.g., toolset selectors, region
    * selectors, tenant selectors). The generated adapter forwards these to upstream
@@ -270,6 +272,8 @@ export interface SchemaBuildOutput {
     source_server_name?: string;
     source_server_version?: string;
     source_capture_name: string;
+    /** Sorted, distinct names of variables the schema reads for its upstream. */
+    env_vars: string[];
     warning_count: number;
     operation_count: number;
     /** Operations in the bundle that overrides left out of the adapter. */
