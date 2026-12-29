@@ -1,3 +1,4 @@
+import { buildOperationParams, indexInputSchemas } from "./parameter-schemas.js";
 import { RESULT_SHAPING_RUNTIME } from "./result-shaping-runtime.js";
 import { TENANCY_RUNTIME } from "./tenancy-runtime.js";
 import type {
@@ -160,27 +161,7 @@ function applyOverrides(
   return next;
 }
 
-function toSchemaOperation(operation: DiscoveryOperation): AdapterSchemaOperation {
-  const params =
-    operation.params.length > 0
-      ? Object.fromEntries(
-          operation.params.map((param) => [
-            param.name,
-            {
-              type: param.type,
-              required: param.required || undefined,
-              description: param.description,
-              default: param.default,
-              enum: param.enum,
-              minimum: param.minimum,
-              maximum: param.maximum,
-              pattern: param.pattern,
-              format: param.format,
-            },
-          ]),
-        )
-      : undefined;
-
+function toSchemaOperation(operation: DiscoveryOperation, params: AdapterSchemaOperation["params"]): AdapterSchemaOperation {
   if (operation.danger_level === "forbidden") {
     throw new Error(`Operation '${operation.operation_name}' cannot be emitted because danger_level 'forbidden' is not runnable.`);
   }
@@ -459,17 +440,6 @@ export function buildSchemaFromDiscoveryBundle(options: {
     },
   };
 
-  for (const operation of operations) {
-    const key = endpointKey(operation.endpoint);
-    const list = schema.operations[key] ?? [];
-    list.push(toSchemaOperation(operation));
-    schema.operations[key] = list;
-  }
-
-  if (overrides?.result_shaping) {
-    schema.result_shaping = validateResultShaping(overrides.result_shaping, schema);
-  }
-
   const builderWarnings: SchemaBuildOutput["warnings"] = isStdioTransport && bundle.source.auth.type === "bearer"
     ? [
         {
@@ -479,6 +449,34 @@ export function buildSchemaFromDiscoveryBundle(options: {
         },
       ]
     : [];
+  const inputs = indexInputSchemas(bundle.raw_capture?.tools);
+  const operationMetadata = operations.map((operation) => {
+    const { params, paramsSchema } = buildOperationParams(operation, inputs.get(operation.source_tool_name), builderWarnings);
+    const key = endpointKey(operation.endpoint);
+    const list = schema.operations[key] ?? [];
+    list.push(toSchemaOperation(operation, params));
+    schema.operations[key] = list;
+
+    const paramMappings = Object.fromEntries(
+      operation.params
+        .filter((param) => param.name !== param.original_name)
+        .map((param) => [param.name, param.original_name]),
+    );
+    return {
+      source_tool_name: operation.source_tool_name,
+      operation_name: operation.operation_name,
+      endpoint: operation.endpoint,
+      needs_review: operation.needs_review,
+      review_reasons: operation.review_reasons,
+      param_mappings: Object.keys(paramMappings).length > 0 ? paramMappings : undefined,
+      ...(paramsSchema ? { params_schema: paramsSchema } : {}),
+    };
+  });
+
+  if (overrides?.result_shaping) {
+    schema.result_shaping = validateResultShaping(overrides.result_shaping, schema);
+  }
+
   const { names: envVars } = checkedEnvironment(schema, options.allowedEnvVars);
   if (envVars.length > 0) {
     builderWarnings.push({
@@ -500,22 +498,7 @@ export function buildSchemaFromDiscoveryBundle(options: {
       warning_count: warnings.length,
       operation_count: operations.length,
       ...(excludedOperations.length > 0 ? { excluded_operations: excludedOperations } : {}),
-      operations: operations.map((operation) => {
-        const paramMappings = Object.fromEntries(
-          operation.params
-            .filter((param) => param.name !== param.original_name)
-            .map((param) => [param.name, param.original_name]),
-        );
-
-        return {
-          source_tool_name: operation.source_tool_name,
-          operation_name: operation.operation_name,
-          endpoint: operation.endpoint,
-          needs_review: operation.needs_review,
-          review_reasons: operation.review_reasons,
-          param_mappings: Object.keys(paramMappings).length > 0 ? paramMappings : undefined,
-        };
-      }),
+      operations: operationMetadata,
     },
     warnings,
   };
@@ -775,6 +758,59 @@ npm run start
 ${CALL_CONTROL_SECTION}${resultShapingSection(schema)}`;
 }
 
+// Both runtimes read the optional JSON Schema from the same provenance as parameter mappings.
+const PARAMETER_INTROSPECTION = `type OperationParam = {
+  type: string;
+  required?: boolean;
+  description?: string;
+  default?: unknown;
+  enum?: string[];
+  minimum?: number;
+  maximum?: number;
+  pattern?: string;
+  format?: string;
+};
+type ParameterSchema = {
+  type?: string | string[];
+  items?: unknown;
+  anyOf?: ParameterSchema[];
+  oneOf?: ParameterSchema[];
+};
+type AdapterProvenance = {
+  operations?: Array<{
+    operation_name: string;
+    param_mappings?: Record<string, string>;
+    params_schema?: { properties: Record<string, ParameterSchema> };
+  }>;
+};
+const adapterProvenance = provenance as unknown as AdapterProvenance;
+
+function parameterDetails(definition: OperationDefinition, useCapture = true) {
+  const captured = useCapture
+    ? adapterProvenance.operations?.find((entry) => entry.operation_name === definition.name)?.params_schema?.properties
+    : undefined;
+  const entries = Object.entries(definition.params ?? {});
+  const properties = Object.fromEntries(entries.map(([name, { required, ...flat }]) => [
+    name, captured && Object.hasOwn(captured, name) ? captured[name] : flat,
+  ]));
+  const parameters = entries.map(([name, param]) => {
+    const schema = properties[name] as ParameterSchema;
+    const alternatives = schema.anyOf ?? schema.oneOf;
+    const items = schema.items ?? alternatives?.find((branch) => branch.type === "array")?.items;
+    return {
+      name, type: param.type, required: Boolean(param.required),
+      description: param.description, default: param.default, enum: param.enum,
+      minimum: param.minimum, maximum: param.maximum, pattern: param.pattern, format: param.format,
+      ...(param.type === "array" && items && typeof items === "object" ? { items } : {}),
+    };
+  });
+  if (!captured) return { parameters };
+  // The live definition also includes adapter-supplied parameters (e.g. the tenant selector).
+  const required = parameters.filter((param) => param.required).map((param) => param.name);
+  return { parameters, params_schema: { type: "object", properties, ...(required.length ? { required } : {}) } };
+}
+`;
+
 /** Shared by native and proxy adapters, before either dispatches an operation. */
 const ENDPOINT_ROUTING = `const TOOL_NAME_BY_ENDPOINT: Record<EndpointName, string> = {
   CREATE: "mcp_aql_create",
@@ -943,18 +979,13 @@ import type {
   ListToolsResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import rawSchema from "./schema.json" with { type: "json" };
+import provenance from "./provenance.json" with { type: "json" };
 ${hasTemplates ? 'import rawTemplates from "./templates.json" with { type: "json" };\n' : ""}
 const execFileAsync = promisify(execFile);
 
 type EndpointKey = "create" | "read" | "update" | "delete" | "execute";
 type EndpointName = "CREATE" | "READ" | "UPDATE" | "DELETE" | "EXECUTE";
-type OperationParam = {
-  type: string;
-  required?: boolean;
-  description?: string;
-  default?: unknown;
-  enum?: string[];
-};
+${PARAMETER_INTROSPECTION}
 type OperationDefinition = {
   name: string;
   maps_to: string;
@@ -1234,9 +1265,7 @@ function buildOperationDetails(name: string) {
     name, endpoint: item.endpoint, mcpTool: TOOL_NAME_BY_ENDPOINT[item.endpoint],
     description: item.definition.description,
     ...operationSafety(item.endpoint, item.definition),
-    parameters: Object.entries(item.definition.params ?? {}).map(([pn, p]) => ({
-      name: pn, type: p.type, required: Boolean(p.required), description: p.description, default: p.default, enum: p.enum,
-    })),
+    ...parameterDetails(item.definition${hasTemplates ? ", !Object.hasOwn(rawTemplates, name)" : ""}),
   };
 }
 
@@ -1574,17 +1603,7 @@ import provenance from "./provenance.json" with { type: "json" };
 
 type EndpointKey = "create" | "read" | "update" | "delete" | "execute";
 type EndpointName = "CREATE" | "READ" | "UPDATE" | "DELETE" | "EXECUTE";
-type OperationParam = {
-  type: string;
-  required?: boolean;
-  description?: string;
-  default?: unknown;
-  enum?: string[];
-  minimum?: number;
-  maximum?: number;
-  pattern?: string;
-  format?: string;
-};
+${PARAMETER_INTROSPECTION}
 type OperationDefinition = {
   name: string;
   maps_to: string;
@@ -1628,12 +1647,6 @@ type OperationIndexEntry = {
   endpoint: EndpointName;
   definition: OperationDefinition;
 };
-type AdapterProvenance = {
-  operations?: Array<{
-    operation_name: string;
-    param_mappings?: Record<string, string>;
-  }>;
-};
 type OperationArguments = Record<string, unknown> & {
   operation?: unknown;
   params?: unknown;
@@ -1641,9 +1654,6 @@ type OperationArguments = Record<string, unknown> & {
 };
 
 const schema = rawSchema as unknown as AdapterSchema;
-// Provenance is generated by the schema builder; this is a read-side projection of the broader metadata shape.
-const adapterProvenance = provenance as unknown as AdapterProvenance;
-
 // Only the names reviewed at generation time may be read, even if schema.json changes.
 const UPSTREAM_ENV_VARS = new Set<string>(${JSON.stringify(envVars)});
 function readUpstreamEnv(name: string): string | undefined {
@@ -1762,18 +1772,7 @@ function buildOperationDetails(name: string) {
     mcpTool: TOOL_NAME_BY_ENDPOINT[item.endpoint],
     description: item.definition.description,
     ...operationSafety(item.endpoint, item.definition),
-    parameters: Object.entries(item.definition.params ?? {}).map(([paramName, param]) => ({
-      name: paramName,
-      type: param.type,
-      required: Boolean(param.required),
-      description: param.description,
-      default: param.default,
-      enum: param.enum,
-      minimum: param.minimum,
-      maximum: param.maximum,
-      pattern: param.pattern,
-      format: param.format,
-    })),
+    ...parameterDetails(item.definition),
     returns: {
       name: "WrappedToolResult",
       kind: "object",

@@ -66,6 +66,24 @@ test("schema builder emits spec-valid adapter schema with github overrides appli
   assert.equal(addCommentToPendingReviewOperation?.param_mappings?.pull_number, "pullNumber");
 });
 
+test("nested input schemas stay outside the closed adapter parameter definitions", async () => {
+  const output = await buildSchemaFromBundle({ bundlePath: path.join(__dirname, "fixtures/nested-parameters.json") });
+  const ajv = new AjvCtor({ allErrors: true, strict: false });
+  addFormatsFn(ajv);
+  const validate = ajv.compile(JSON.parse(await readFile(schemaSpecPath, "utf8")));
+  assert.equal(validate(output.schema), true, ajv.errorsText(validate.errors));
+  for (const op of output.metadata.operations) {
+    assert.ok(op.params_schema);
+    ajv.compile(op.params_schema);
+  }
+
+  // Regression for #26. A misplaced JSON Schema keyword must still fail validation.
+  const invalid = structuredClone(output.schema);
+  Object.assign(invalid.operations.read[0].params!.asset_ids, { items: { type: "string" } });
+  assert.equal(validate(invalid), false);
+  assert.match(ajv.errorsText(validate.errors), /additional properties/i);
+});
+
 test("schema builder propagates custom discovery headers into the adapter schema", async () => {
   // Build a synthetic discovery bundle that carries a custom toolset-selector header,
   // mimicking what mcpaql-interrogate would write for `X-MCP-Toolsets: all` style captures.

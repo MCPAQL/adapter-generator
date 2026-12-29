@@ -1,0 +1,112 @@
+{
+  "schema_version": "1.0.0-draft",
+  "source": {
+    "name": "nested-parameters",
+    "server_url": "https://example.invalid/mcp",
+    "auth": { "type": "none" }
+  },
+  "raw_capture": {
+    "tools": [
+      {
+        "name": "create_action",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "schedule": {
+              "type": ["null", "object"],
+              "properties": {
+                "hour": { "type": "integer", "minimum": 0, "maximum": 23 },
+                "timezone": { "type": "string" },
+                "reminders": {
+                  "type": ["array", "null"],
+                  "items": { "type": "string", "enum": ["email", "chat"] }
+                }
+              },
+              "required": ["hour", "timezone"],
+              "additionalProperties": false
+            }
+          }
+        }
+      },
+      {
+        "name": "searchKnowledgeBase",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "assetIds": { "type": ["null", "array"], "items": { "type": "string" } },
+            "query": { "type": "string", "pattern": "^\\S" }
+          },
+          "required": ["query"]
+        }
+      },
+      {
+        "name": "browser_file_upload",
+        "inputSchema": {
+          "type": "object",
+          "properties": { "paths": { "type": "array", "items": { "type": "string" } } }
+        }
+      },
+      {
+        "name": "browser_fill_form",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "fields": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "name": { "type": "string", "description": "Human-readable field name" },
+                  "type": { "type": "string", "enum": ["textbox", "checkbox", "radio", "combobox", "slider"] },
+                  "ref": { "type": "string" },
+                  "value": { "type": "string" }
+                },
+                "required": ["name", "type", "ref", "value"],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": ["fields"]
+        }
+      }
+    ]
+  },
+  "normalized_bundle": {
+    "warnings": [],
+    "operations": [
+      {
+        "source_tool_name": "create_action", "operation_name": "create_action", "maps_to": "tool:create_action",
+        "description": "Create action", "endpoint": "CREATE", "endpoint_confidence": "high",
+        "danger_level": "reversible", "needs_review": false, "review_reasons": [],
+        "params": [
+          { "name": "schedule", "original_name": "schedule", "type": "object", "required": false, "source_path": "inputSchema.properties.schedule" }
+        ]
+      },
+      {
+        "source_tool_name": "searchKnowledgeBase", "operation_name": "search_knowledge_base", "maps_to": "tool:searchKnowledgeBase",
+        "description": "Search knowledge base", "endpoint": "READ", "endpoint_confidence": "high",
+        "danger_level": "safe", "needs_review": false, "review_reasons": [],
+        "params": [
+          { "name": "asset_ids", "original_name": "assetIds", "type": "object", "required": false, "source_path": "inputSchema.properties.assetIds" },
+          { "name": "query", "original_name": "query", "type": "string", "required": true, "pattern": "^\\S", "source_path": "inputSchema.properties.query" }
+        ]
+      },
+      {
+        "source_tool_name": "browser_file_upload", "operation_name": "browser_file_upload", "maps_to": "tool:browser_file_upload",
+        "description": "Upload files", "endpoint": "EXECUTE", "endpoint_confidence": "high",
+        "danger_level": "dangerous", "needs_review": false, "review_reasons": [],
+        "params": [
+          { "name": "paths", "original_name": "paths", "type": "array", "required": false, "source_path": "inputSchema.properties.paths" }
+        ]
+      },
+      {
+        "source_tool_name": "browser_fill_form", "operation_name": "browser_fill_form", "maps_to": "tool:browser_fill_form",
+        "description": "Fill form", "endpoint": "EXECUTE", "endpoint_confidence": "high",
+        "danger_level": "dangerous", "needs_review": false, "review_reasons": [],
+        "params": [
+          { "name": "fields", "original_name": "fields", "type": "array", "required": true, "source_path": "inputSchema.properties.fields" }
+        ]
+      }
+    ]
+  }
+}

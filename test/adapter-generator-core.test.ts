@@ -90,7 +90,7 @@ test("generated schemas preserve the danger level and confirmation derived after
 
 test("adapter-generator-core source has no live Node builtin imports", async () => {
   const coreSrcDir = path.resolve(import.meta.dirname, "../packages/adapter-generator-core/src");
-  const files = ["index.ts", "types.ts"];
+  const files = ["index.ts", "parameter-schemas.ts", "types.ts"];
   const builtinModuleNames = new Set(builtinModules.map((moduleName) => moduleName.replace(/^node:/, "")));
 
   for (const file of files) {

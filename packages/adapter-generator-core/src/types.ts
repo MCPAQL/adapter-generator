@@ -33,6 +33,11 @@ export interface DiscoveryOperation {
 
 export interface DiscoveryBundle {
   schema_version: "1.0.0-draft";
+  /** Present on MCP captures, optional for older and hand-written bundles. */
+  raw_capture?: {
+    tools: unknown[];
+    [key: string]: unknown;
+  };
   source: {
     name: string;
     server_url: string;
@@ -292,6 +297,12 @@ export interface SchemaBuildOutput {
       needs_review: boolean;
       review_reasons: string[];
       param_mappings?: Record<string, string>;
+      /** JSON Schema for named introspection. Adapter ParameterDefinition is closed. */
+      params_schema?: {
+        type: "object";
+        properties: Record<string, Record<string, unknown>>;
+        required?: string[];
+      };
     }>;
   };
   warnings: DiscoveryBundle["normalized_bundle"]["warnings"];
