@@ -7,7 +7,14 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
+import ts from "typescript";
+
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import {
   generateAdapterPackage,
@@ -110,6 +117,68 @@ test("emitted server carries the hardened template runtime", () => {
   }
   // The unresolved-placeholder regex must survive template-literal escaping.
   assert.ok(server.includes("result.matchAll(/\\{\\{(\\w+)\\}\\}/g)"), "unresolved-param regex must be intact");
+});
+
+const dollarPatterns = ["$&", "$$", "$`", "$'", "price $$100 $& $' $`"];
+
+test("interpolateTemplate preserves literal dollar patterns at every occurrence", () => {
+  const pkg = generateAdapterPackage({ schema: nativeSchema(), templates: templatesDoc() });
+  const server = fileContent(pkg, "src/server.ts");
+  const helpers = server.match(/^(?:function (?:sanitizeForJxa|interpolateTemplate)|class NativeExecutionError)\b[\s\S]*?^}/gm);
+  assert.ok(helpers);
+  const js = ts.transpile(helpers.join("\n"), { target: ts.ScriptTarget.ES2022 });
+  const interpolate = new Function(`${js}\nreturn interpolateTemplate;`)();
+  const entry = { script: "[{{value}},{{value}}]", params: { value: { type: "text" } } };
+  for (const text of dollarPatterns) {
+    for (const value of [text, JSON.stringify({ text }), { text }, [text]]) {
+      const script = interpolate("echo", entry, { value });
+      assert.equal(script, JSON.stringify([value, value]));
+    }
+  }
+});
+
+test("generated native adapter round-trips dollar patterns in text and JSON through JXA", async (t) => {
+  const templates = templatesDoc();
+  templates.templates.list_messages = {
+    language: "JavaScript",
+    script: "JSON.stringify([{{text}}, {{json}}, JSON.parse({{json}})])",
+    params: { text: { type: "text" }, json: { type: "text" } },
+  };
+  const dir = await mkdtemp(path.join(tmpdir(), "mcpaql-jxa-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  for (const file of generateAdapterPackage({ schema: nativeSchema(), templates }).files) {
+    const target = path.join(dir, file.path);
+    await mkdir(path.dirname(target), { recursive: true });
+    await writeFile(target, file.content);
+  }
+  await symlink(path.resolve(import.meta.dirname, "../node_modules"), path.join(dir, "node_modules"), "dir");
+  // Execute the actual script passed to osascript, including parsing it, on any platform.
+  await writeFile(path.join(dir, "jxa.mjs"), `
+    import childProcess from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    import { runInNewContext } from "node:vm";
+    childProcess.execFile = (_file, args, _options, callback) => {
+      callback(null, { stdout: runInNewContext(args.at(-1)) });
+    };
+    syncBuiltinESMExports();
+  `);
+  const client = new Client({ name: "jxa-test", version: "1.0.0" });
+  t.after(() => client.close());
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: ["--import", "tsx", "--import", "./jxa.mjs", "src/server.ts"],
+    cwd: dir,
+  }));
+  for (const text of dollarPatterns) {
+    const payload = { messages: [{ text }] };
+    const json = JSON.stringify(payload);
+    const result = await client.callTool({
+      name: "mcp_aql_read",
+      arguments: { operation: "list_messages", params: { text, json } },
+    });
+    const response = JSON.parse((result.content as Array<{ text: string }>)[0].text);
+    assert.deepEqual(response, { success: true, data: [text, json, payload] }, text);
+  }
 });
 
 test("without templates the emitted server is template-free and errors stay hardened", () => {
