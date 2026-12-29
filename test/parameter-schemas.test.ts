@@ -393,6 +393,68 @@ test("unevaluatedItems sees prefix items evaluated by both $ref and its siblings
   ]);
 });
 
+const draft2019Root = { $schema: "https://json-schema.org/draft/2019-09/schema" };
+const stringPair = [{ type: "string" }, { type: "string" }];
+const longString = { type: "string", minLength: 3 };
+
+test("Draft 2019-09 tuples with contains and unevaluatedItems omit the fragment and keep flat params", () => {
+  const { schema, metadata, warnings } = buildWith({
+    label: { type: "string" },
+    row: { type: "array", items: stringPair, contains: longString, unevaluatedItems: false },
+  }, {}, ["row"], draft2019Root);
+  assert.equal(metadata.operations[0].params_schema, undefined);
+  assert.deepEqual(schema.operations.read[0].params, {
+    label: { type: "string" }, row: { type: "array", required: true },
+  });
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+  assert.equal(warnings[0].field, "row");
+  assert.match(warnings[0].message, /contains.*unevaluatedItems/);
+});
+
+test("Draft 2019-09 unevaluatedItems detects contains through references and applicators", () => {
+  const ref = { $ref: "#/$defs/target" };
+  const definitions = { target: { contains: longString } };
+  for (const branch of [ref, { allOf: [{ anyOf: [ref] }] }, { if: true, then: { contains: false } }]) {
+    const row = { type: "array", unevaluatedItems: false, ...branch };
+    const { metadata, warnings } = buildWith({ row }, definitions, ["row"], draft2019Root);
+    assert.equal(metadata.operations[0].params_schema, undefined);
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+    assert.equal(warnings[0].field, "row");
+    assert.match(warnings[0].message, /contains.*unevaluatedItems/);
+  }
+});
+
+test("Draft 2019-09 keeps independent array constraints and only applies adjacent contains bounds", () => {
+  const row = { type: "array", items: stringPair, unevaluatedItems: false, minContains: 1, maxContains: 1 };
+  const tags = { type: "array", contains: longString, minContains: 1, maxContains: 1 };
+  const { metadata, warnings } = buildWith({ row, tags }, { unused: tags }, ["row", "tags"], draft2019Root);
+  assert.deepEqual(warnings, []);
+  const validate = new Ajv2020({ strictTuples: false }).compile(metadata.operations[0].params_schema!);
+  assert.equal(validate({ row: ["a", "b"], tags: ["abc"] }), true);
+  assert.equal(validate({ row: ["a", "b", "ccc"], tags: ["abc"] }), false);
+  assert.equal(validate({ row: [], tags: ["a"] }), false);
+  assert.equal(validate({ row: [], tags: ["abc", "def"] }), false);
+});
+
+test("Draft 2020-12 and undeclared tuples preserve contains alongside unevaluatedItems", () => {
+  const row = { type: "array", prefixItems: stringPair, contains: longString, unevaluatedItems: false };
+  const validator = new Ajv2020({ strictTuples: false });
+  const upstream = validator.compile(row);
+  assert.equal(upstream(["a", "b", "ccc"]), true);
+  for (const root of [{ $schema: "https://json-schema.org/draft/2020-12/schema" }, {}]) {
+    const { metadata, warnings } = buildWith({ row }, {}, ["row"], root);
+    assert.deepEqual(warnings, []);
+    const fragment = metadata.operations[0].params_schema!;
+    assert.deepEqual(fragment.properties.row, row);
+    const projected = validator.compile(fragment);
+    for (const value of [["a", "b", "ccc"], ["abc", "b"], ["a", "b"], [1, "abc"]]) {
+      assert.equal(projected({ row: value }), upstream(value), JSON.stringify(value));
+    }
+  }
+});
+
 test("unevaluated constraints inside a $ref target cannot see the caller's annotations", () => {
   const target = {
     properties: { name: { type: "string" } }, unevaluatedProperties: false,

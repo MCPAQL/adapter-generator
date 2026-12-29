@@ -102,14 +102,20 @@ function resolveReference(root: Schema, ref: unknown): unknown {
 // depth since repeated references can expand exponentially even without cycles.
 function schemaProjector(root: Schema, draft: number | undefined) {
   let nodes = 0;
-  function project(value: unknown, depth = 0): Schema | boolean {
+  function project(value: unknown, depth = 0, underUnevaluatedItems = false): Schema | boolean {
     if (depth > MAX_DEPTH || ++nodes > MAX_NODES) throw new SchemaError("schema depth or size limit exceeded");
     if (typeof value === "boolean") {
       if (draft === 4) throw new SchemaError("invalid Draft-04 boolean schema");
       return value;
     }
     if (!isObject(value)) throw new SchemaError("invalid schema");
-    const child = (entry: unknown) => project(entry, depth + 1);
+    // Draft 2020-12 counts contains matches as evaluated. Carry the 2019-09
+    // restriction through every projected subschema, including $ref targets.
+    const inScope = underUnevaluatedItems || (draft === 2019 && Object.hasOwn(value, "unevaluatedItems"));
+    if (inScope && Object.hasOwn(value, "contains")) {
+      throw new SchemaError("cannot preserve Draft 2019-09 'contains' with 'unevaluatedItems'");
+    }
+    const child = (entry: unknown) => project(entry, depth + 1, inScope);
     // In Draft-04 through Draft-07 the entire object is a reference. Do not
     // even traverse ignored siblings, including annotations and other refs.
     if (isLegacyReference(value, draft)) return child(resolveReference(root, value.$ref));
@@ -190,10 +196,14 @@ function schemaProjector(root: Schema, draft: number | undefined) {
           if (!isUniqueStringArray(entry)) throw new SchemaError("invalid required properties");
           result.required = entry;
           break;
+        case "minContains": case "maxContains":
+          // Both drafts ignore non-adjacent bounds, but strict Ajv rejects them.
+          if (draft !== 2019 || Object.hasOwn(value, "contains")) result[key] = entry;
+          break;
         case "type": case "title": case "description": case "default": case "enum": case "const":
         case "minimum": case "maximum": case "multipleOf":
         case "minLength": case "maxLength": case "pattern": case "format":
-        case "minItems": case "maxItems": case "uniqueItems": case "minContains": case "maxContains":
+        case "minItems": case "maxItems": case "uniqueItems":
         case "minProperties": case "maxProperties":
           result[key] = entry;
           break;
