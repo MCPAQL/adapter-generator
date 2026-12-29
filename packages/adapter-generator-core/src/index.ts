@@ -109,7 +109,7 @@ function validateTenancy(tenancy: AdapterTenancy, operations: DiscoveryOperation
     throw new Error(`Tenancy list_operation '${tenancy.list_operation}' must be a READ operation in the schema.`);
   }
   if (listOperation.params.some((param) => param.required)) {
-    throw new Error(`Tenancy list_operation '${tenancy.list_operation}' must not have required parameters; the adapter calls it with none.`);
+    throw new Error(`Tenancy list_operation '${tenancy.list_operation}' must not have required parameters. The adapter requests the first page without arguments.`);
   }
   for (const name of tenancy.unscoped_operations ?? []) {
     if (!byName.has(name)) {
@@ -1260,8 +1260,9 @@ for (const signal of ["SIGINT", "SIGTERM"] as const) {
 }
 
 /** Emitted upstream runtime for streamable-HTTP adapters: bearer auth, captured headers, base URL override. */
-const HTTP_UPSTREAM_RUNTIME = `let upstreamClient: Client | undefined;
-let upstreamTransport: StreamableHTTPClientTransport | undefined;
+const HTTP_UPSTREAM_RUNTIME = `// The undefined key is the plain HTTP connection or the account-wide connection.
+const upstreamClients = new Map<string | undefined, { ready: Promise<Client>; transport: StreamableHTTPClientTransport }>();
+let closingUpstream = false;
 
 function textResult(payload: unknown): CallToolResult {
   return {
@@ -1328,22 +1329,49 @@ function buildUpstreamHeaders(): Record<string, string> {
   return headers;
 }
 
-async function getUpstreamClient(): Promise<Client> {
-  if (upstreamClient) {
-    return upstreamClient;
-  }
+async function getUpstreamClient(key?: string, buildHeaders = buildUpstreamHeaders): Promise<Client> {
+  if (closingUpstream) throw new Error("The adapter is shutting down.");
+  const existing = upstreamClients.get(key);
+  if (existing) return existing.ready;
 
-  const headers = buildUpstreamHeaders();
+  const headers = buildHeaders();
+  const client = new Client({ name: schema.name, version: schema.version });
   const transport = new StreamableHTTPClientTransport(new URL(resolveBaseUrl()), {
     requestInit: {
       headers: Object.keys(headers).length > 0 ? headers : undefined,
     },
   });
-  const client = new Client({ name: schema.name, version: schema.version });
-  await client.connect(transport);
-  upstreamClient = client;
-  upstreamTransport = transport;
-  return upstreamClient;
+  // A late close or rejection must never evict a replacement for this key.
+  function evict(): boolean {
+    if (upstreamClients.get(key)?.transport !== transport) return false;
+    upstreamClients.delete(key);
+    return true;
+  }
+  client.onclose = evict;
+
+  // Publish the transport and shared promise before starting the handshake.
+  const ready = Promise.resolve().then(async () => {
+    if (closingUpstream) throw new Error("The adapter is shutting down.");
+    await client.connect(transport);
+    if (upstreamClients.get(key)?.transport !== transport) {
+      throw new Error("Upstream connection closed during initialization.");
+    }
+    return client;
+  }).catch(async (error) => {
+    // The SDK may already have closed the transport on an initialization error.
+    if (evict()) await transport.close().catch(() => undefined);
+    throw error;
+  });
+  upstreamClients.set(key, { ready, transport });
+  return ready;
+}
+
+async function closeUpstreamTransport(): Promise<void> {
+  closingUpstream = true;
+  const entries = [...upstreamClients.values()];
+  upstreamClients.clear();
+  // Closing the transport aborts even a handshake that has not completed.
+  await Promise.allSettled(entries.map((entry) => entry.transport.close()));
 }
 `;
 
@@ -1457,6 +1485,17 @@ async function connectUpstream(): Promise<Client> {
   upstreamClient = client;
   upstreamTransport = transport;
   return upstreamClient;
+}
+
+async function closeUpstreamTransport(): Promise<void> {
+  closingUpstream = true;
+  // A child still starting is not yet upstreamTransport; stop it too so it is never orphaned.
+  await startingTransport?.close();
+  if (upstreamTransport) {
+    await upstreamTransport.close();
+    upstreamTransport = undefined;
+    upstreamClient = undefined;
+  }
 }
 `;
 
@@ -2277,14 +2316,6 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest,
 
 const transport = new StdioServerTransport();
 await server.connect(transport);
-
-async function closeUpstreamTransport() {
-${tenancy ? "  await closeTenantClients();\n" : ""}${stdio ? "  closingUpstream = true;\n  // A child still starting is not yet upstreamTransport; stop it too so it is never orphaned.\n  await startingTransport?.close();\n" : ""}  if (upstreamTransport) {
-    await upstreamTransport.close();
-    upstreamTransport = undefined;
-    upstreamClient = undefined;
-  }
-}
 
 let shuttingDown = false;
 function shutdown(): void {

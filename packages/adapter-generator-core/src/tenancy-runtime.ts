@@ -80,63 +80,77 @@ schema.operations.update = [
   },
 ];
 
-const tenantClients = new Map<string, { client: Client; transport: StreamableHTTPClientTransport }>();
+const MAX_TENANT_PAGES = 100;
 let tenantCache: Tenant[] | undefined;
+let tenantListing: Promise<Tenant[]> | undefined;
 let activeTenant: TenantRef | undefined;
 
-async function getTenantClient(tenantId: string | undefined): Promise<Client> {
-  const key = tenantId ?? "";
-  const existing = tenantClients.get(key);
-  if (existing) return existing.client;
-
-  const headers = buildUpstreamHeaders();
-  for (const name of Object.keys(headers)) {
-    if (name.toLowerCase() === TENANCY.header.toLowerCase()) delete headers[name];
-  }
-  if (tenantId) headers[TENANCY.header] = tenantId;
-
-  const transport = new StreamableHTTPClientTransport(new URL(resolveBaseUrl()), {
-    requestInit: { headers },
+function getTenantClient(tenantId: string | undefined): Promise<Client> {
+  return getUpstreamClient(tenantId, () => {
+    const headers = buildUpstreamHeaders();
+    for (const name of Object.keys(headers)) {
+      if (name.toLowerCase() === TENANCY.header.toLowerCase()) delete headers[name];
+    }
+    if (tenantId) headers[TENANCY.header] = tenantId;
+    return headers;
   });
-  const client = new Client({ name: schema.name, version: schema.version });
-  await client.connect(transport);
-  tenantClients.set(key, { client, transport });
-  return client;
-}
-
-async function closeTenantClients(): Promise<void> {
-  const entries = [...tenantClients.values()];
-  tenantClients.clear();
-  await Promise.allSettled(entries.map((entry) => entry.transport.close()));
 }
 
 async function listTenants(refresh = false): Promise<Tenant[]> {
   if (tenantCache && !refresh) return tenantCache;
+  tenantListing ??= fetchTenants().finally(() => {
+    tenantListing = undefined;
+  });
+  return tenantListing;
+}
+
+async function fetchTenants(): Promise<Tenant[]> {
   const listOperation = (schema.operations.read ?? []).find((operation) => operation.name === TENANCY.list_operation);
   if (!listOperation) throw new TenancyError("TENANCY_MISCONFIGURED", "List operation " + TENANCY.list_operation + " is missing.");
 
   const client = await getTenantClient(undefined);
-  const result = await client.callTool({ name: listOperation.maps_to.replace(/^tool:/, ""), arguments: {} });
-  if (result.isError) {
-    throw new TenancyError("UPSTREAM_TOOL_ERROR", "Could not list " + TENANCY.noun + "s.", { content: result.content });
+  const name = listOperation.maps_to.replace(/^tool:/, "");
+  const listPath = TENANCY.list_path ?? "data";
+  const tenants: Tenant[] = [];
+  const seen = new Set<string>();
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_TENANT_PAGES; page++) {
+    const args = cursor === undefined ? {} : mapParamsToUpstream(listOperation.name, { cursor });
+    const result = await client.callTool({ name, arguments: args });
+    if (result.isError) {
+      throw new TenancyError("UPSTREAM_TOOL_ERROR", "Could not list " + TENANCY.noun + "s.", { content: result.content });
+    }
+    const structured = (result.structuredContent ?? {}) as Record<string, unknown>;
+    // An account with no tenants may return null for the list.
+    const items = structured[listPath] ?? [];
+    if (!Array.isArray(items)) {
+      throw new TenancyError("TENANCY_MISCONFIGURED", "List result has no array at '" + listPath + "'.");
+    }
+    for (const item of items) {
+      if (!item || typeof item !== "object") continue;
+      const id = item[TENANCY.id_field];
+      if (typeof id !== "string" && typeof id !== "number") continue;
+      const tenantName = item[TENANCY.name_field];
+      tenants.push({
+        id: String(id),
+        name: typeof tenantName === "string" ? tenantName : null,
+        is_default: TENANCY.default_field ? item[TENANCY.default_field] === true : false,
+      });
+    }
+
+    const next = structured.nextCursor ?? structured.next_cursor ?? result.nextCursor;
+    if (next == null || next === "") {
+      // A failed refresh must never replace a complete list with a partial one.
+      tenantCache = tenants;
+      return tenants;
+    }
+    if (typeof next !== "string" || seen.has(next)) {
+      throw new TenancyError("TENANCY_PAGINATION_ERROR", "Tenant list returned an invalid or repeated cursor.");
+    }
+    seen.add(next);
+    cursor = next;
   }
-  const structured = (result.structuredContent ?? {}) as Record<string, unknown>;
-  const raw = structured[TENANCY.list_path ?? "data"];
-  // An account with no tenants may return null for the list.
-  const items = raw === null || raw === undefined ? [] : raw;
-  if (!Array.isArray(items)) {
-    throw new TenancyError("TENANCY_MISCONFIGURED", "List result has no array at '" + (TENANCY.list_path ?? "data") + "'.");
-  }
-  tenantCache = items
-    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
-    // Ids may be strings or numbers upstream; they travel as header strings.
-    .filter((item) => typeof item[TENANCY.id_field] === "string" || typeof item[TENANCY.id_field] === "number")
-    .map((item) => ({
-      id: String(item[TENANCY.id_field]),
-      name: typeof item[TENANCY.name_field] === "string" ? (item[TENANCY.name_field] as string) : null,
-      is_default: TENANCY.default_field ? item[TENANCY.default_field] === true : false,
-    }));
-  return tenantCache;
+  throw new TenancyError("TENANCY_PAGINATION_ERROR", "Tenant list exceeded " + MAX_TENANT_PAGES + " pages.");
 }
 
 async function findTenant(value: string): Promise<Tenant> {
@@ -188,8 +202,8 @@ async function resolveCallTenant(operationName: string, params: Record<string, u
 
 async function handleTenancyOperation(operationName: string, params: Record<string, unknown>) {
   if (operationName === GET_ACTIVE_TENANT) {
-    const active = await getActiveTenant();
     const tenants = await listTenants(true);
+    const active = await getActiveTenant();
     return {
       success: true,
       data: {
