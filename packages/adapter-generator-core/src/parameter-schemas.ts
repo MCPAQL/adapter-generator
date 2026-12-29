@@ -38,6 +38,11 @@ function parameterType(schema: Schema, fallback: string): string {
 
 class SchemaError extends Error {}
 
+function isPropertyDependency(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((name) => typeof name === "string")
+    && new Set(value).size === value.length;
+}
+
 // Resolve local JSON Pointers against this tool only. Inlining keeps the resulting
 // fragment independent of the original property names and the tool's $defs.
 function resolveReference(root: Schema, ref: unknown): unknown {
@@ -45,7 +50,12 @@ function resolveReference(root: Schema, ref: unknown): unknown {
   if (typeof ref !== "string" || !ref.startsWith("#/")) throw new SchemaError("non-local or unsupported reference");
   let target: unknown = root;
   for (const part of ref.slice(2).split("/")) {
-    const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
+    let key: string;
+    try {
+      key = decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~");
+    } catch {
+      throw new SchemaError("malformed reference encoding");
+    }
     if (Array.isArray(target) && /^(0|[1-9]\d*)$/.test(key)) target = target[Number(key)];
     else if (isObject(target) && Object.hasOwn(target, key)) target = target[key];
     else throw new SchemaError("unresolved reference");
@@ -63,13 +73,44 @@ function schemaProjector(root: Schema) {
     if (!isObject(value)) throw new SchemaError("invalid schema");
     const child = (entry: unknown) => project(entry, depth + 1);
     const result: Schema = {};
+    let dependentRequired: Map<string, string[]> | undefined;
+    let dependentSchemas: Map<string, Schema | boolean> | undefined;
     for (const [key, entry] of Object.entries(value)) {
       switch (key) {
-        case "properties": case "patternProperties": case "dependentSchemas":
+        case "properties": case "patternProperties":
           if (!isObject(entry)) throw new SchemaError("invalid property map");
           result[key] = Object.fromEntries(Object.entries(entry).map(([name, schema]) => [name, child(schema)]));
           break;
-        case "items": case "additionalProperties": case "contains": case "propertyNames":
+        case "dependencies": case "dependentRequired": case "dependentSchemas":
+          // Draft-07 combines both kinds. Accumulate constraints in either keyword order.
+          if (!isObject(entry)) throw new SchemaError("invalid dependency map");
+          for (const [name, dep] of Object.entries(entry)) {
+            if (key === "dependentRequired" || (key === "dependencies" && Array.isArray(dep))) {
+              if (!isPropertyDependency(dep)) throw new SchemaError("invalid property dependency");
+              dependentRequired ??= new Map();
+              const existing = dependentRequired.get(name);
+              dependentRequired.set(name, existing ? [...new Set([...existing, ...dep])] : dep);
+            } else {
+              dependentSchemas ??= new Map();
+              const existing = dependentSchemas.get(name);
+              const projected = child(dep);
+              dependentSchemas.set(name, existing === undefined ? projected : { allOf: [existing, projected] });
+            }
+          }
+          break;
+        case "items":
+          if (Array.isArray(entry)) {
+            if (!entry.length || Object.hasOwn(value, "prefixItems")) throw new SchemaError("invalid tuple items");
+            result.prefixItems = entry.map(child);
+          } else {
+            result.items = child(entry);
+          }
+          break;
+        case "additionalItems":
+          // Draft-07 only applies additionalItems after a tuple.
+          if (Array.isArray(value.items)) result.items = child(entry);
+          break;
+        case "additionalProperties": case "contains": case "propertyNames":
         case "not": case "if": case "then": case "else": case "unevaluatedProperties": case "unevaluatedItems":
           result[key] = child(entry);
           break;
@@ -81,13 +122,15 @@ function schemaProjector(root: Schema) {
         case "minimum": case "maximum": case "exclusiveMinimum": case "exclusiveMaximum": case "multipleOf":
         case "minLength": case "maxLength": case "pattern": case "format":
         case "minItems": case "maxItems": case "uniqueItems": case "minContains": case "maxContains":
-        case "required": case "minProperties": case "maxProperties": case "dependentRequired":
+        case "required": case "minProperties": case "maxProperties":
           result[key] = entry;
           break;
         case "$dynamicRef":
           throw new SchemaError("unsupported dynamic reference");
       }
     }
+    if (dependentRequired) result.dependentRequired = Object.fromEntries(dependentRequired);
+    if (dependentSchemas) result.dependentSchemas = Object.fromEntries(dependentSchemas);
     if (value.$ref === undefined) return result;
     const target = child(resolveReference(root, value.$ref));
     if (Object.keys(result).length === 0) return target;
@@ -103,8 +146,10 @@ function schemaProjector(root: Schema) {
 }
 
 function hasDetails(schema: Schema): boolean {
-  return Array.isArray(schema.type) || ["items", "properties", "additionalProperties", "anyOf", "oneOf", "allOf"]
-    .some((key) => schema[key] !== undefined);
+  return Array.isArray(schema.type) || [
+    "items", "prefixItems", "properties", "additionalProperties", "dependencies",
+    "dependentRequired", "dependentSchemas", "anyOf", "oneOf", "allOf",
+  ].some((key) => schema[key] !== undefined);
 }
 
 function parameterSource(raw: unknown, param: DiscoveryParam): Schema | undefined {

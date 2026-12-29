@@ -114,6 +114,106 @@ test("local item references resolve within the tool and leave no dangling pointe
   assert.equal(validate({ matrix: [[-1]] }), false);
 });
 
+test("local references decode URI fragments before JSON Pointer escapes", () => {
+  const { metadata } = buildWith(
+    { values: { type: "array", items: { $ref: "#/$defs/My%20Type" } } },
+    { "My Type": { $ref: "#/$defs/a%7E1b%7E0c" }, "a/b~c": { type: "integer" } },
+  );
+  assert.deepEqual(metadata.operations[0].params_schema?.properties.values.items, { type: "integer" });
+
+  // An invalid escape must fail even if the literal token happens to exist.
+  const malformed = buildWith({ values: { type: "array", items: { $ref: "#/$defs/%ZZ" } } }, { "%ZZ": true });
+  assert.equal(malformed.metadata.operations[0].params_schema, undefined);
+  assert.equal(malformed.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+});
+
+test("draft-07 property dependencies require the named properties only when triggered", () => {
+  const { metadata } = buildWith({
+    payment: { type: "object", dependencies: { credit_card: ["billing_address"] } },
+  });
+  const fragment = metadata.operations[0].params_schema!;
+  assert.deepEqual(fragment.properties.payment, {
+    type: "object", dependentRequired: { credit_card: ["billing_address"] },
+  });
+  const validate = ajv.compile(fragment);
+  assert.equal(validate({ payment: {} }), true);
+  assert.equal(validate({ payment: { credit_card: "1234" } }), false);
+  assert.equal(validate({ payment: { credit_card: "1234", billing_address: "Main St" } }), true);
+});
+
+test("draft-07 schema dependencies resolve local references and preserve boolean schemas", () => {
+  const billing = { type: "object", required: ["billing_address"] };
+  const { metadata } = buildWith({
+    payment: { type: "object", dependencies: { credit_card: { $ref: "#/$defs/billing" }, blocked: false } },
+  }, { billing });
+  const fragment = metadata.operations[0].params_schema!;
+  assert.deepEqual(fragment.properties.payment.dependentSchemas, { credit_card: billing, blocked: false });
+  const validate = ajv.compile(fragment);
+  assert.equal(validate({ payment: {} }), true);
+  assert.equal(validate({ payment: { credit_card: "1234" } }), false);
+  assert.equal(validate({ payment: { credit_card: "1234", billing_address: "Main St" } }), true);
+  assert.equal(validate({ payment: { blocked: false } }), false);
+});
+
+test("legacy and modern dependencies both apply regardless of keyword order", () => {
+  const legacy = { dependencies: { card: ["address", "name"], bank: { required: ["account"] } } };
+  const modern = {
+    dependentRequired: { card: ["name", "code"] },
+    dependentSchemas: { bank: { required: ["routing"] } },
+  };
+  for (const constraints of [{ ...legacy, ...modern }, { ...modern, ...legacy }]) {
+    const { metadata } = buildWith({ payment: { type: "object", ...constraints } });
+    const validate = ajv.compile(metadata.operations[0].params_schema!);
+    const payment = { card: "1234", address: "Main St", name: "A", code: 123, bank: "B", account: 1, routing: 2 };
+    assert.equal(validate({ payment }), true);
+    for (const key of ["address", "name", "code", "account", "routing"] as const) {
+      const { [key]: missing, ...incomplete } = payment;
+      assert.equal(validate({ payment: incomplete }), false, key);
+    }
+  }
+});
+
+test("malformed or recursive dependencies omit the entire operation schema", () => {
+  const ref = { $ref: "#/$defs/node" };
+  for (const dependencies of [null, [], { x: null }, { x: "y" }, { x: ["y", 1] }, { x: ["y", "y"] }, { x: ref }]) {
+    const output = buildWith({
+      other: { type: "array", items: true }, node: { type: "object", dependencies },
+    }, { node: { dependencies: { x: ref } } });
+    assert.equal(output.metadata.operations[0].params_schema, undefined);
+    assert.equal(output.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+    assert.equal(output.warnings[0].field, "node");
+  }
+});
+
+test("draft-07 tuples preserve positional and additional item constraints", () => {
+  const label = { $ref: "#/$defs/label" };
+  const count = { $ref: "#/$defs/count" };
+  const { metadata } = buildWith({
+    pair: { type: "array", additionalItems: false, items: [label, count], minItems: 2 },
+    row: { type: "array", items: [label], additionalItems: count },
+  }, { label: { type: "string" }, count: { type: "integer" } });
+  const fragment = metadata.operations[0].params_schema!;
+  assert.deepEqual(fragment.properties.row, {
+    type: "array", prefixItems: [{ type: "string" }], items: { type: "integer" },
+  });
+  const validate = new Ajv2020({ strictTuples: false }).compile(fragment);
+  assert.equal(validate({ pair: ["a", 1], row: ["b", 2] }), true);
+  assert.equal(validate({ pair: [1, "a"], row: [] }), false);
+  assert.equal(validate({ pair: ["a", 1, 2], row: [] }), false);
+  assert.equal(validate({ pair: ["a", 1], row: ["b", "bad"] }), false);
+});
+
+test("open tuples keep their prefix and invalid tuples omit the operation schema", () => {
+  const items = [{ type: "string" }];
+  const open = buildWith({ row: { type: "array", items } });
+  assert.deepEqual(open.metadata.operations[0].params_schema?.properties.row, { type: "array", prefixItems: items });
+  for (const tuple of [{ items: [] }, { items, prefixItems: [false] }, { items, additionalItems: null }]) {
+    const output = buildWith({ row: { type: "array", ...tuple } });
+    assert.equal(output.metadata.operations[0].params_schema, undefined);
+    assert.equal(output.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+  }
+});
+
 test("shared definitions can be reused but cannot expand without a bound", () => {
   const definitions: Record<string, unknown> = { leaf: { type: "string" } };
   let node = { $ref: "#/$defs/leaf" };
