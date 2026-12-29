@@ -63,6 +63,8 @@ The generated adapter then:
 - picks the starting tenant from `default_env` if set, otherwise the tenant flagged by `default_field`, otherwise the only tenant
 - drops any captured static tenant header and keeps one upstream connection per tenant
 
+Tenant discovery starts with `{}` and passes each `nextCursor` to the next request as `cursor`, using the list operation's parameter mappings. It reads `nextCursor` from the structured content or the tool result and also accepts `next_cursor` in structured content. An invalid or repeated cursor, or a continuation after 100 pages, returns `TENANCY_PAGINATION_ERROR`. Only a complete list replaces the cached tenants.
+
 Schema build fails if the upstream is not HTTP, `list_operation` is not a READ operation or has required parameters, an operation that declares `<noun>_id` is not listed as unscoped, an unscoped operation is unknown, `noun` is not lowercase snake_case, or a generated operation name collides with an existing one. See `examples/generated/chief-mcp-projects` for a worked example.
 
 ## Publishable packages

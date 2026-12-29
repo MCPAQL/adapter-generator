@@ -269,7 +269,7 @@ test("tenancy runtime is emitted only for tenant-scoped schemas and parses", () 
   const scopedSource = source(scoped.schema);
   assert.doesNotMatch(plainSource, /Tenancy \(generated from schema\.tenancy\)/);
   assert.match(scopedSource, /Tenancy \(generated from schema\.tenancy\)/);
-  assert.match(scopedSource, /await closeTenantClients\(\);/);
+  assert.match(scopedSource, /await getTenantClient\(tenant\?\.id\)/);
   assert.match(scopedSource, /resolveCallTenant\(operationName, params\)/);
 
   const { diagnostics } = ts.transpileModule(scopedSource, {
