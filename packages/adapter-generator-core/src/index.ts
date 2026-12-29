@@ -1,3 +1,4 @@
+import { RESULT_SHAPING_RUNTIME } from "./result-shaping-runtime.js";
 import { TENANCY_RUNTIME } from "./tenancy-runtime.js";
 import type {
   AdapterPackageConfig,
@@ -271,7 +272,7 @@ const HANDLE_PLACEHOLDER = "${handle}";
 const UNSAFE_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 
 function containsPlaceholder(value: unknown): boolean {
-  if (value === HANDLE_PLACEHOLDER) return true;
+  if (typeof value === "string") return value.includes(HANDLE_PLACEHOLDER);
   if (Array.isArray(value)) return value.some(containsPlaceholder);
   if (value && typeof value === "object") return Object.values(value).some(containsPlaceholder);
   return false;
@@ -698,17 +699,22 @@ Every endpoint except EXECUTE also accepts a batch, \`{ operations: [{ operation
 function resultShapingSection(schema: AdapterSchemaDocument): string {
   const shaping = schema.result_shaping;
   if (!shaping) return "";
-  const lines = ["", "Result shaping is on:", ""];
+  const lines = ["", "### Result shaping", ""];
   if (shaping.drop_duplicate_text) {
-    lines.push("- Text content that is JSON for exactly the structured content is dropped.");
+    lines.push("- The adapter drops JSON text blocks that duplicate structured content. Dropping only duplicates never prompts a repeat call.");
   }
   const operations = new Set((shaping.handles ?? []).flatMap((rule) => rule.operations)).size;
+  lines.push(
+    `- The budget is ${shaping.max_result_chars ?? 0} characters per response. \`MCPAQL_RESULT_BUDGET_CHARS\` overrides it. Zero disables the budget.`,
+    "- The adapter counts UTF-16 units in the serialized MCP tool result, including escaped text, metadata and batch framing. JSON-RPC framing is excluded.",
+  );
   if (operations > 0) {
-    lines.push(
-      `- Over ${shaping.max_result_chars} characters per operation (\`MCPAQL_RESULT_BUDGET_CHARS\` overrides; 0 disables), results of ${operations} READ operation${operations === 1 ? "" : "s"} become a summary plus a ready-to-call continuation that pages the retained result.`,
-    );
+    lines.push(`- Summaries with ready-to-call continuations are available for ${operations} READ operation${operations === 1 ? "" : "s"}. A single READ without a usable handle keeps its data even over budget.`);
   }
-  lines.push("- Every shaped result lists what it omitted in `_meta.shaped`. Pass `params._full_result: true` to get the unshaped result.");
+  lines.push(
+    "- A READ batch shares one budget. The adapter summarizes entries with the largest savings first and preserves order. If the summaries or batch still cannot fit, `RESULT_BUDGET_EXCEEDED` indicates that you need fewer reads or a higher budget.",
+    "- `_meta.shaped` lists omissions. Set `params._full_result: true` on an operation to bypass shaping for that entry. Explicit full results, errors, approval records and non-READ responses can exceed the budget.",
+  );
   return `${lines.join("\n")}\n`;
 }
 
@@ -1316,12 +1322,6 @@ const HTTP_UPSTREAM_RUNTIME = `// The undefined key is the plain HTTP connection
 const upstreamClients = new Map<string | undefined, { ready: Promise<Client>; transport: StreamableHTTPClientTransport }>();
 let closingUpstream = false;
 
-function textResult(payload: unknown): CallToolResult {
-  return {
-    content: [{ type: "text", text: JSON.stringify(payload) }],
-  };
-}
-
 function resolveToken(): string {
   if (!schema.auth || schema.auth.type !== "bearer") {
     throw new Error("This adapter is not configured for bearer auth.");
@@ -1441,12 +1441,6 @@ let upstreamConnecting: Promise<Client> | undefined;
 let startingTransport: StdioClientTransport | undefined;
 let upstreamExitNotice: string | undefined;
 let closingUpstream = false;
-
-function textResult(payload: unknown): CallToolResult {
-  return {
-    content: [{ type: "text", text: JSON.stringify(payload) }],
-  };
-}
 
 function resolveStdioTarget(): NonNullable<AdapterSchema["target"]["stdio"]> {
   const stdio = schema.target.stdio;
@@ -1888,136 +1882,10 @@ function buildIntrospection(params: Record<string, unknown>) {
   };
 }
 
-type ResultHandleRule = {
-  operations: string[];
-  id_path: string;
-  keep_paths: string[];
-  continuation: { operation: string; params: Record<string, unknown> };
-};
-type ResultShaping = { max_result_chars?: number; drop_duplicate_text?: boolean; handles?: ResultHandleRule[] };
-type ProxiedResult = { source_tool: string; content: unknown; structured_content: unknown; is_error: boolean };
-
-const RESULT_SHAPING = (schema as unknown as { result_shaping?: ResultShaping }).result_shaping;
-
-// Read only when shaping is configured; its own parser, independent of the timer settings.
-function resultBudgetChars(): number {
-  if (!RESULT_SHAPING) return 0;
-  const raw = process.env.MCPAQL_RESULT_BUDGET_CHARS?.trim();
-  if (!raw) return RESULT_SHAPING.max_result_chars ?? 0;
-  if (!/^\\d+$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
-    throw new Error("MCPAQL_RESULT_BUDGET_CHARS must be a non-negative integer number of characters (0 disables).");
-  }
-  return Number(raw);
-}
-const RESULT_BUDGET_CHARS = resultBudgetChars();
-
-function valueAtPath(value: unknown, path: string): unknown {
-  let current = value;
-  for (const segment of path.split(".")) {
-    if (!current || typeof current !== "object" || Array.isArray(current) || !Object.hasOwn(current, segment)) return undefined;
-    current = (current as Record<string, unknown>)[segment];
-  }
-  return current;
-}
-
-// Null-prototype containers: a kept path can never reach Object.prototype.
-function pickPaths(value: unknown, paths: string[]): Record<string, unknown> {
-  const picked: Record<string, unknown> = Object.create(null);
-  for (const path of paths) {
-    const found = valueAtPath(value, path);
-    if (found === undefined) continue;
-    const segments = path.split(".");
-    let target = picked;
-    for (const segment of segments.slice(0, -1)) {
-      if (!Object.hasOwn(target, segment)) target[segment] = Object.create(null);
-      target = target[segment] as Record<string, unknown>;
-    }
-    target[segments[segments.length - 1]] = found;
-  }
-  return picked;
-}
-
-function withHandle(value: unknown, handle: string): unknown {
-  if (value === "\${handle}") return handle;
-  if (Array.isArray(value)) return value.map((entry) => withHandle(entry, handle));
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, withHandle(entry, handle)]));
-  }
-  return value;
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return \`[\${value.map(canonicalJson).join(",")}]\`;
-  if (value && typeof value === "object") {
-    return \`{\${Object.keys(value).sort().map((key) => \`\${JSON.stringify(key)}:\${canonicalJson((value as Record<string, unknown>)[key])}\`).join(",")}}\`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
-// A text block counts as a duplicate only if it is JSON for exactly the structured content.
-function isDuplicateText(block: { type?: string; text?: unknown }, structured: unknown): boolean {
-  if (block.type !== "text" || typeof block.text !== "string") return false;
-  try {
-    return canonicalJson(JSON.parse(block.text)) === canonicalJson(structured);
-  } catch {
-    return false;
-  }
-}
-
-// Opt-in shaping of a successful result. Nothing is dropped silently: _meta.shaped lists what
-// was omitted, and params._full_result: true returns the unshaped result.
-function shapeResult(operationName: string, data: ProxiedResult, fullResult: boolean): { data: unknown; meta?: Record<string, unknown> } {
-  if (!RESULT_SHAPING || fullResult) return { data };
-  const omitted: string[] = [];
-  let shaped: Record<string, unknown> = { ...data };
-  if (RESULT_SHAPING.drop_duplicate_text && data.structured_content !== null && Array.isArray(data.content)) {
-    const kept = (data.content as Array<{ type?: string; text?: unknown }>).filter((block) => !isDuplicateText(block, data.structured_content));
-    if (kept.length !== data.content.length) {
-      shaped.content = kept;
-      omitted.push("content text blocks that repeat structured_content exactly");
-    }
-  }
-  const rule = RESULT_BUDGET_CHARS > 0 ? RESULT_SHAPING.handles?.find((candidate) => candidate.operations.includes(operationName)) : undefined;
-  let budgetExceeded: Record<string, unknown> | undefined;
-  if (rule) {
-    const shapedChars = JSON.stringify(shaped).length;
-    if (shapedChars > RESULT_BUDGET_CHARS) {
-      const id = valueAtPath(data.structured_content, rule.id_path);
-      const handle = typeof id === "string" || typeof id === "number" ? String(id) : "";
-      if (handle !== "") {
-        shaped = {
-          source_tool: data.source_tool,
-          content: [],
-          structured_content: pickPaths(data.structured_content, rule.keep_paths),
-          is_error: data.is_error,
-          handle,
-          continuation: { tool: TOOL_NAME_BY_ENDPOINT.READ, ...(withHandle(rule.continuation, handle) as object) },
-        };
-        omitted.push("content", \`structured_content except \${rule.keep_paths.join(", ")}\`);
-      } else {
-        // Over budget, but no usable handle: return everything and say why it was not shaped.
-        budgetExceeded = { chars: shapedChars, budget: RESULT_BUDGET_CHARS, reason: \`no handle at \${rule.id_path}; full result returned\` };
-      }
-    }
-  }
-  if (omitted.length === 0) {
-    return budgetExceeded ? { data, meta: { shaped: { omitted: [], budget_exceeded: budgetExceeded } } } : { data };
-  }
-  return {
-    data: shaped,
-    meta: {
-      shaped: {
-        original_chars: JSON.stringify(data).length,
-        returned_chars: JSON.stringify(shaped).length,
-        omitted,
-        ...(budgetExceeded ? { budget_exceeded: budgetExceeded } : {}),
-        full_result: "Repeat the call with params._full_result: true for the unshaped result.",
-      },
-    },
-  };
-}
+${RESULT_SHAPING_RUNTIME}
 
 type UpstreamCallContext = {
+  batchBudget?: BatchBudget;
   signal?: AbortSignal;
   progressToken?: string | number;
   sendProgress?: (progress: { progress: number; total?: number; message?: string }) => Promise<void>;
@@ -2164,16 +2032,12 @@ ${tenancy ? "      _meta: tenantMeta,\n" : ""}    };
 ${tenancy ? "      _meta: tenantMeta,\n" : ""}    };
   }
 
-  const shaped = shapeResult(operationName, {
+  return shapeResult(operationName, {
     source_tool: sourceTool,
     content: result.content,
     structured_content: result.structuredContent ?? null,
     is_error: Boolean(result.isError),
-  }, fullResult);
-  return {
-    success: true,
-    data: shaped.data,
-${tenancy ? "    _meta: { ...tenantMeta, ...shaped.meta },\n" : "    ...(shaped.meta ? { _meta: shaped.meta } : {}),\n"}  };
+  }, fullResult, call?.batchBudget${tenancy ? ", tenantMeta" : ""});
 }
 
 const server = new Server(
@@ -2369,7 +2233,9 @@ server.setRequestHandler(CallToolRequestSchema, async (request: CallToolRequest,
         error: { code: "VALIDATION_AMBIGUOUS_REQUEST", message: "Send either operation or operations, not both." },
       });
     }
-    return textResult(await runBatch(toolName, args.operations, call));
+    if (toolName === TOOL_NAME_BY_ENDPOINT.READ && RESULT_BUDGET_CHARS > 0) call.batchBudget = new BatchBudget();
+    const batch = await runBatch(toolName, args.operations, call);
+    return call.batchBudget && batch.results ? call.batchBudget.render(batch) : textResult(batch);
   }
 
   const operation = typeof args.operation === "string" ? args.operation : "";
