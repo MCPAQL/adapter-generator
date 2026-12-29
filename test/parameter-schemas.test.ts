@@ -415,11 +415,43 @@ test("local references decode URI fragments before JSON Pointer escapes", () => 
     { "My Type": { $ref: "#/$defs/a%7E1b%7E0c" }, "a/b~c": { type: "integer" } },
   );
   assert.deepEqual(metadata.operations[0].params_schema?.properties.values, { type: "array", items: { type: "integer" } });
+});
 
-  // An invalid escape must fail even if the literal token happens to exist.
-  const malformed = buildWith({ values: { type: "array", items: { $ref: "#/$defs/%ZZ" } } }, { "%ZZ": true });
-  assert.equal(malformed.metadata.operations[0].params_schema, undefined);
-  assert.equal(malformed.warnings[0].code, "PARAMS_SCHEMA_OMITTED");
+test("encoded slashes separate JSON Pointer tokens even when a literal key matches", () => {
+  const definitions = {
+    group: { $defs: { value: { type: "integer" } } },
+    "group/$defs/value": { type: "string" },
+  };
+  for (const $ref of ["#/$defs/group%2F$defs%2Fvalue", "#%2F$defs/group/$defs/value"]) {
+    const { metadata, warnings } = buildWith({ values: { type: "array", items: { $ref } } }, definitions);
+    assert.deepEqual(warnings, [], $ref);
+    assert.deepEqual(metadata.operations[0].params_schema?.properties.values, { type: "array", items: { type: "integer" } }, $ref);
+  }
+});
+
+test("local references unescape each JSON Pointer token exactly once", () => {
+  const definitions = {
+    "a/b": { type: "string" }, "a~b": { type: "integer" }, "a~1b": { type: "boolean" }, name: { type: "number" },
+  };
+  for (const [$ref, items] of [
+    ["#/$defs/a~1b", definitions["a/b"]],
+    ["#/$defs/a~0b", definitions["a~b"]],
+    ["#/$defs/a~01b", definitions["a~1b"]],
+    ["#/%24defs/name", definitions.name],
+  ] as const) {
+    const { metadata, warnings } = buildWith({ values: { type: "array", items: { $ref } } }, definitions);
+    assert.deepEqual(warnings, [], $ref);
+    assert.deepEqual(metadata.operations[0].params_schema?.properties.values, { type: "array", items }, $ref);
+  }
+});
+
+test("invalid local pointers omit the schema even when the literal token exists", () => {
+  const definitions = { "%ZZ": true, "a~2b": true, "a~": true };
+  for (const $ref of ["#/$defs/%ZZ", "#/$defs/a~2b", "#/$defs/a~", "#/$defs/a%7E2b", "#%24defs"]) {
+    const { metadata, warnings } = buildWith({ values: { type: "array", items: { $ref } } }, definitions);
+    assert.equal(metadata.operations[0].params_schema, undefined, $ref);
+    assert.equal(warnings[0].code, "PARAMS_SCHEMA_OMITTED", $ref);
+  }
 });
 
 test("draft-2019-09 recursive array items omit the whole fragment and keep flat parameters", () => {

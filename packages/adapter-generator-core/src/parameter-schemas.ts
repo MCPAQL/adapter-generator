@@ -71,21 +71,26 @@ function isUniqueStringArray(value: unknown): value is string[] {
 // Resolve local JSON Pointers against this tool only. Inlining keeps the resulting
 // fragment independent of the original property names and the tool's $defs.
 function resolveReference(root: Schema, ref: unknown): unknown {
-  if (ref === "#") return root;
-  if (typeof ref !== "string" || !ref.startsWith("#/")) throw new SchemaError("non-local or unsupported reference");
+  if (typeof ref !== "string" || !ref.startsWith("#")) throw new SchemaError("non-local or unsupported reference");
+  // RFC 6901 §6: encoded slashes delimit tokens, while ~1 represents a slash within a token.
+  let pointer: string;
+  try {
+    pointer = decodeURIComponent(ref.slice(1));
+  } catch {
+    throw new SchemaError("malformed reference encoding");
+  }
+  if (pointer === "") return root;
+  if (!pointer.startsWith("/")) throw new SchemaError("unsupported reference fragment");
+
   let target: unknown = root;
-  for (const part of ref.slice(2).split("/")) {
+  for (const part of pointer.slice(1).split("/")) {
     // A pointer can jump straight to a subschema inside an embedded resource,
     // bypassing projection of the parent that changed the base URI.
     if (target !== root && isObject(target) && (typeof target.$id === "string" || typeof target.id === "string")) {
       throw new SchemaError("reference crosses a nested schema identifier");
     }
-    let key: string;
-    try {
-      key = decodeURIComponent(part).replaceAll("~1", "/").replaceAll("~0", "~");
-    } catch {
-      throw new SchemaError("malformed reference encoding");
-    }
+    if (/~(?![01])/.test(part)) throw new SchemaError("invalid JSON Pointer escape");
+    const key = part.replaceAll("~1", "/").replaceAll("~0", "~");
     if (Array.isArray(target) && /^(0|[1-9]\d*)$/.test(key)) target = target[Number(key)];
     else if (isObject(target) && Object.hasOwn(target, key)) target = target[key];
     else throw new SchemaError("unresolved reference");
